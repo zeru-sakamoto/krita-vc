@@ -220,6 +220,23 @@ barely visible grid with no per-theme values, and the two light themes override 
 the grid vanish on True Black, whose `--color-bg` is already `#000` and can't get darker. Any
 replacement has to mix toward a contrasting token for the same reason.
 
+The grid is a set of nested sub-grids (`ZoomGrid` in `VersionMapPanel.tsx`), like zooming out of
+graph paper. Each cell holds a 4×4 block of smaller cells, starting from 24 units, and line weight
+never changes. A tier fades in as its cells grow from 6px to 20px on screen, then shifts toward a
+stronger "major" color over the next subdivision step. Zooming out, the finest tier fades away,
+the one above it becomes the minor lines, and a new major tier appears above that. Zooming in,
+24-unit cells subdivide the same way. Everything follows the zoom continuously, so nothing pops.
+This replaced a single fixed 24-unit gap, which shrank to under 5px at the 20% minimum zoom and
+packed into a moiré on large maps. Tiers line up because React Flow's `Lines` pattern draws a line
+on every multiple of the gap, so every coarse line is also a fine one.
+
+Every connector dot sits on a grid crossing. The grid is anchored on a node's dot through React
+Flow's `offset` (`gridOffset`), and every distance between two dots is a whole multiple of the
+coarsest tier, `GRID_SNAP` (96 units): the column pitch is 3 of them, the lane pitch 4 and the gap
+between wrapped bands 1. That's also why no tier coarser than 96 is drawn, since it would cut
+between nodes. At the 20% minimum zoom a 96-unit cell is still about 19px on screen. Change a pitch
+and the dots fall off the lines, so keep them multiples of `GRID_SNAP`.
+
 ## Zoom, level of detail and the minimap
 
 The wheel zooms toward the cursor and a drag pans (`zoomOnScroll`, `panOnScroll={false}`), the same

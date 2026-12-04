@@ -135,25 +135,30 @@ export function Slider<T extends string | number>({
           }
         }}
       >
-        {/* Accent fill on the travelled portion (DESIGN.md § Slider, Discrete). Scaled, never
+        {/* Accent fill on the travelled portion (DESIGN.md § Slider, Discrete). Moved, never
             sized: a `width: N%` fill would reintroduce the exact bug the thumb comment below
             describes — width is a layout property, and invalidating layout inside the nested
-            backdrop chain each drag frame is what dims the whole screen. A full-width bar
-            scaled from its left edge stays on the compositor with the thumb.
-            The scale factor is the same `ratio`, and the bar's unscaled width is the track's,
-            so its right edge lands exactly on the thumb's centre at every stop: 0 at the first
-            (scaleX(0) paints nothing — no stray nub at the left edge) and the full track width
-            at the last, which is where translate3d puts the thumb's centre. */}
-        <span
-          aria-hidden
-          className="absolute inset-0 rounded-full bg-accent"
-          style={{
-            transform: `scaleX(${ratio})`,
-            transformOrigin: "left",
-            transition: motion,
-            willChange: "transform",
-          }}
-        />
+            backdrop chain each drag frame is what dims the whole screen. So a full-width bar
+            slides in from the left inside a rounded, clipping window the size of the track,
+            and stays on the compositor with the thumb.
+            Slid, not scaled: it used to be `scaleX(ratio)`, which squashes the bar's rounded
+            ends along with it, so the left end looked square at low steps and only grew round
+            toward the last one. Translated, the bar keeps its true radius; the window's own
+            rounding shapes the left end at every step.
+            The offset is the same `ratio` as the thumb's rail, so the bar's right edge lands
+            exactly on the thumb's centre at every stop: fully clipped at the first (no stray
+            nub at the left edge) and flush with the track's end at the last. The clip is a
+            child, not the track itself, because the track's ::before hit area must overflow. */}
+        <span aria-hidden className="absolute inset-0 overflow-hidden rounded-full">
+          <span
+            className="absolute inset-0 rounded-full bg-accent"
+            style={{
+              transform: `translate3d(${(ratio - 1) * 100}%, 0, 0)`,
+              transition: motion,
+              willChange: "transform",
+            }}
+          />
+        </span>
         {/* Positioned with `transform`, never `left`. `left` is a layout property, and this
             thumb lives inside the modal's `.glass` panel — a backdrop-filter over the
             `.scrim`'s own backdrop-filter. Invalidating layout in there each drag frame makes

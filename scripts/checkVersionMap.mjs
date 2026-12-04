@@ -95,7 +95,7 @@ const branch = (name, tip, current) => ({ name, tip, kind: current ? "current" :
 // measured handle positions carry float error, so on the far end it sometimes didn't. The stray
 // point a hair from the corner collapsed that corner's radius to ~0: one bend round, one square.
 {
-  const PITCH = 280; // NODE_W + 72
+  const PITCH = 288; // NODE_PITCH (3 * GRID_SNAP)
   const GAP = 20; // STEP_GAP
   const RADIUS = 16;
   for (const [label, dx, fork] of [

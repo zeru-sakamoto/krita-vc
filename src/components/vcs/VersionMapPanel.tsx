@@ -70,10 +70,17 @@ import {
 import type { Branch, Commit } from "../../types";
 import { shiftLayout } from "../../lib/layoutShift";
 
-/** Horizontal pitch between node columns (node width + gutter). */
-const NODE_PITCH = NODE_W + 72;
-/** Vertical pitch between branch lanes — a node's nominal height plus a gutter. */
-const LANE_PITCH = NODE_H + 60;
+/** Background grid: the finest cell at 100% zoom in flow units, and how many sub-cells span one
+ *  cell of the tier above. GRID_SNAP is the coarsest tier drawn, and every distance between two
+ *  connector dots (column pitch, lane pitch, band gap) is a whole multiple of it, so with the grid
+ *  anchored on a dot (`ZoomGrid`) every dot on the map sits on a line crossing. */
+const GRID_GAP = 24;
+const GRID_SUBDIV = 4;
+const GRID_SNAP = GRID_GAP * GRID_SUBDIV; // 96
+/** Horizontal pitch between node columns (node width + gutter), snapped to the grid. */
+const NODE_PITCH = 3 * GRID_SNAP; // NODE_W + 80
+/** Vertical pitch between branch lanes (a node's nominal height plus a gutter), snapped to the grid. */
+const LANE_PITCH = 4 * GRID_SNAP; // NODE_H + 104
 /** How far a connector runs straight off its handle before it may bend. Deliberately small (and
  *  *not* the gutter half-width): `getSmoothStepPath` drops a gap point only when it lands exactly
  *  on the bend x, and float error in the measured handle positions meant it sometimes didn't —
@@ -97,7 +104,7 @@ const WRAP_KEY = "krita-vc:map-wrap";
 /** Extra space between two wrapped bands, on top of the normal lane gutter: enough that a band
  *  reads as a new row rather than another branch lane. Nothing runs through it; bands are joined
  *  by "continues" markers at their ends (`WrapConnector`). */
-const BAND_GAP = 80;
+const BAND_GAP = GRID_SNAP;
 /** Most bands the auto-wrap will try. Past this the nodes are big enough anyway. */
 const MAX_BANDS = 12;
 
@@ -841,12 +848,7 @@ function VersionMap({
             proOptions={{ hideAttribution: true }}
             className="[&_.react-flow\\_\\_pane]:cursor-grab [&_.react-flow\\_\\_pane.dragging]:cursor-grabbing"
           >
-            <Background
-              variant={BackgroundVariant.Lines}
-              gap={24}
-              size={1}
-              color="var(--color-grid)"
-            />
+            <ZoomGrid />
             <MiniMap
               pannable
               zoomable
@@ -1159,6 +1161,76 @@ function LaneGradients({ links, currentLane }: { links: LaneLink[]; currentLane:
         ))}
       </defs>
     </svg>
+  );
+}
+
+/** On-screen spacing (px) at which a tier is invisible / fully faded in. */
+const GRID_FADE_FROM_PX = 6;
+const GRID_FADE_TO_PX = 20;
+/** How many tiers can be on screen at once (finest visible one and the ones above it). */
+const GRID_TIERS = 4;
+/** Minor lines are the theme's grid colour; a tier strengthens toward this as its cells grow. */
+const GRID_MAJOR_COLOR = "color-mix(in srgb, var(--color-grid) 80%, var(--color-text-muted))";
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+/** Coarsest tier: the one whose cell is GRID_SNAP. Anything coarser wouldn't divide the pitches
+ *  and would cut between nodes; at the 20% minimum zoom GRID_SNAP is still ~19px on screen. */
+const GRID_MAX_LEVEL = Math.round(Math.log(GRID_SNAP / GRID_GAP) / Math.log(GRID_SUBDIV));
+
+/** React Flow's `offset` for a Lines grid of `gap` that puts a line through flow coordinate `at`:
+ *  its pattern draws each line at `gap / 2 - offset` past a multiple of the gap. A zero offset is
+ *  falsy and makes React Flow fall back to its own (1px-shifted) default, so 0 becomes `gap`. */
+function gridOffset(gap: number, at: number): number {
+  const o = (((gap / 2 - at) % gap) + gap) % gap;
+  return o || gap;
+}
+
+/**
+ * The canvas grid as nested sub-grids, like zooming out of graph paper: every cell holds a
+ * GRID_SUBDIV × GRID_SUBDIV block of smaller cells. Line weight never changes. As you zoom
+ * out, the finest tier fades away once its cells get too small to read, and the tier above
+ * it, drawn stronger, takes over as the "minor" lines while a new major tier comes in above.
+ * A single fixed gap shrank to under 5px at minimum zoom and read as a moiré on large maps.
+ *
+ * Everything is continuous in the zoom, so nothing pops. Tiers line up because React Flow's
+ * Lines pattern puts a line on every multiple of the gap, so each coarse line is also a fine
+ * one; coarser tiers render last so their stronger colour sits on top where they coincide.
+ */
+function ZoomGrid() {
+  const zoom = useStore((s) => s.transform[2]);
+  // The finest tier still worth drawing: the first whose cells clear GRID_FADE_FROM_PX. It can
+  // go below level 0, so zooming in subdivides GRID_GAP cells too.
+  const first = Math.ceil(Math.log(GRID_FADE_FROM_PX / (GRID_GAP * zoom)) / Math.log(GRID_SUBDIV));
+  const count = Math.max(1, Math.min(GRID_TIERS, GRID_MAX_LEVEL - first + 1));
+  const tiers = Array.from({ length: count }, (_, i) => {
+    const level = Math.min(first + i, GRID_MAX_LEVEL);
+    const gap = GRID_GAP * GRID_SUBDIV ** level;
+    const px = gap * zoom;
+    // Fade in as the cells grow past the readable minimum...
+    const opacity = clamp01((px - GRID_FADE_FROM_PX) / (GRID_FADE_TO_PX - GRID_FADE_FROM_PX));
+    // ...and strengthen toward the major colour over the next subdivision step, so a tier
+    // reads as "minor" when it's the finest on screen and "major" once a finer one appears.
+    const emphasis = clamp01(Math.log(px / GRID_FADE_TO_PX) / Math.log(GRID_SUBDIV));
+    const color = `color-mix(in srgb, var(--color-grid) ${Math.round((1 - emphasis) * 100)}%, ${GRID_MAJOR_COLOR})`;
+    return { level, gap, opacity, color };
+  });
+  return (
+    <>
+      {tiers
+        .filter((t) => t.opacity > 0)
+        .map((t) => (
+          <Background
+            key={t.level}
+            id={`grid-${t.level}`}
+            variant={BackgroundVariant.Lines}
+            gap={t.gap}
+            // Anchored on a node's connector dot; see GRID_SNAP for why that lands on all of them.
+            offset={[gridOffset(t.gap, NODE_W / 2), gridOffset(t.gap, SPINE_TOP)]}
+            color={t.color}
+            style={{ opacity: t.opacity }}
+          />
+        ))}
+    </>
   );
 }
 

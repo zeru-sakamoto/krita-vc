@@ -833,6 +833,14 @@ because timing is per-machine and belongs with the browser, not the repo).
     `--color-border`. **It mixes toward `--color-text-muted`, not toward black** — mixing toward
     black made the grid vanish on True Black, whose `--color-bg` is already `#000` and cannot get
     darker. Any replacement must stay a mix toward a *contrasting* token for the same reason.
+    The grid is **nested sub-grids** (`ZoomGrid`): 4×4 subdivision from a 24-unit cell, fixed
+    line weight, each tier fading in by its on-screen cell size and strengthening toward a
+    major color as finer tiers appear — continuous in the zoom, so zooming reads as stepping out
+    of graph paper. A single fixed gap shrank to <5px at minimum zoom and read as a moiré.
+    **Every connector dot sits on a grid crossing**: the grid is anchored on a dot via React
+    Flow's `offset` (`gridOffset`), and `NODE_PITCH`/`LANE_PITCH`/`BAND_GAP` are whole multiples
+    of `GRID_SNAP` (96), the coarsest tier drawn. Keep them multiples or the dots drift off the
+    lines (`scripts/checkVersionMap.mjs` hardcodes `NODE_PITCH`, so update it too).
   - Opening a version unmounts the *canvas* (not the panel — see "mounted once" below), which
     would come back at the origin (i.e. scrolled to the *oldest* version). The viewport is stashed
     in a ref on the way out and handed back as `defaultViewport` on the way in.
