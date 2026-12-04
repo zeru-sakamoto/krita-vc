@@ -43,6 +43,7 @@ import { useWindowChrome } from "../../lib/windowChrome";
 import { useLegacyHistory } from "../../lib/legacyHistory";
 import { MAP_ROW_LENGTHS, useMapRowLength } from "../../lib/mapRowLength";
 import { CPU_BUDGETS, useCpuBudget } from "../../lib/cpuBudget";
+import { useDiscordPresence } from "../../lib/discordPresence";
 import type { Repository, Stash } from "../../types";
 
 type SettingsCategory = "appearance" | "performance" | "storage" | "stash";
@@ -217,6 +218,7 @@ function AppearanceSettings({
         active={legacyHistory}
         onToggle={toggleLegacyHistory}
       />
+      <DiscordPresenceRow />
       <MapRowLengthRow />
       <label className="mt-2 block">
         {/* Leading icon per section label — the row anatomy the Storage and Performance tabs
@@ -276,6 +278,19 @@ function AppearanceSettings({
         <Button onClick={onReplayWelcome}>Replay welcome</Button>
       </div>
     </>
+  );
+}
+
+/** Reads and writes its own context, like `CpuBudgetRow`. Off by default; the copy says who sees it. */
+function DiscordPresenceRow() {
+  const { enabled, toggle } = useDiscordPresence();
+  return (
+    <ToggleRow
+      label="Show in Discord status"
+      detail="While the app is open, your Discord friends see you're using Krita Version Control. Your artwork names are never shared."
+      active={enabled}
+      onToggle={toggle}
+    />
   );
 }
 

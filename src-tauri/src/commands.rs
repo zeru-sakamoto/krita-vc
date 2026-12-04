@@ -98,6 +98,17 @@ pub async fn set_cpu_budget(percent: u8) -> std::result::Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Show or hide the "Playing Krita Version Control" Discord status. App-global and off by
+/// default; the frontend persists the choice and pushes it here on startup and on change.
+/// Returns at once: the IPC work happens on `discord.rs`'s own thread.
+#[tauri::command]
+pub fn set_discord_presence(enabled: bool) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    crate::discord::set_enabled(enabled);
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = enabled;
+}
+
 // --- kvcimg raster delivery ---------------------------------------------------------------
 // Document stores the `kvcimg` URI scheme is allowed to serve from. Only diff commands register
 // here, so the scheme can never be steered at an arbitrary path — and even for a registered

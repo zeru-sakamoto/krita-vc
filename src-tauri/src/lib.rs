@@ -4,6 +4,8 @@ pub mod commands;
 pub mod commit;
 pub mod cpu;
 pub mod delta;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod discord;
 pub mod diskspace;
 pub mod error;
 pub mod gc;
@@ -83,6 +85,7 @@ pub fn run() {
             commands::set_repo_config,
             commands::repo_storage_stats,
             commands::set_cpu_budget,
+            commands::set_discord_presence,
             commands::get_store_root,
             commands::set_store_root,
         ])

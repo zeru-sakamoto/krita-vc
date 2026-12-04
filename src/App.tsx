@@ -7,6 +7,7 @@ import { ThemeProvider } from "./lib/theme";
 import { RepositoryProvider } from "./lib/repository";
 import { WindowChromeProvider } from "./lib/windowChrome";
 import { CpuBudgetProvider } from "./lib/cpuBudget";
+import { DiscordPresenceProvider } from "./lib/discordPresence";
 import { ToastProvider } from "./lib/toast";
 import { RightClickGuard } from "./lib/rightClickGuard";
 import { TourProvider } from "./lib/tour";
@@ -24,11 +25,13 @@ function App() {
                 <AuthorNameProvider>
                   <WindowChromeProvider>
                     <CpuBudgetProvider>
-                      <OnboardingProvider>
-                        <TourProvider>
-                          <AppShell />
-                        </TourProvider>
-                      </OnboardingProvider>
+                      <DiscordPresenceProvider>
+                        <OnboardingProvider>
+                          <TourProvider>
+                            <AppShell />
+                          </TourProvider>
+                        </OnboardingProvider>
+                      </DiscordPresenceProvider>
                     </CpuBudgetProvider>
                   </WindowChromeProvider>
                 </AuthorNameProvider>

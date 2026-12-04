@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "krita-vc",
+        "title": "Krita Version Control",
         "width": 1440,
         "height": 900,
         "backgroundColor": "#131210",

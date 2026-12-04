@@ -224,6 +224,7 @@ See [stashes.md](stashes.md#commands) for the details.
 | `get_repo_config(path)` | The editable `<store>/config.json` settings (`cacheMaxBytes`, `tilePixelDeltas`, `lowMemoryDiff`), through `Repo::open_without_log`. |
 | `set_repo_config(path, cacheMaxBytes, tilePixelDeltas, lowMemoryDiff)` | Save those settings through `Repo::save_config`, a config-only write. |
 | `set_cpu_budget(percent)` | Rebuild the engine's worker pool at a new share of the cores (see [cpu-headroom.md](cpu-headroom.md)). |
+| `set_discord_presence(enabled)` | Show or hide the opt-in "Playing Krita Version Control" Discord status (`discord.rs`). Returns at once; a background thread talks to the local Discord client, retries every 30 s while Discord isn't running, and never sends an artwork name. Off by default, persisted by `src/lib/discordPresence.tsx`. |
 
 ### Backup and restore
 
