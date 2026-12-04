@@ -401,16 +401,24 @@ function VersionMap({
     });
     const edges: WrapEdge[] = [];
     for (const c of drawn) {
-      const toCol = layout.placed.get(c.id)?.col ?? 1;
+      const to = layout.placed.get(c.id);
+      const toCol = to?.col ?? 1;
+      const toLane = to?.lane ?? 0;
       for (const p of c.parents) {
         const from = layout.placed.get(p);
-        if (from) edges.push({ fromCol: from.col, toCol });
+        if (from) edges.push({ fromCol: from.col, toCol, fromLane: from.lane, toLane });
       }
     }
     if (preview) {
       cells.push({ id: PREVIEW_ID, col: preview.col, lane: layout.currentLane });
       const tip = currentBranch.tip ? layout.placed.get(currentBranch.tip) : undefined;
-      if (tip) edges.push({ fromCol: tip.col, toCol: preview.col });
+      if (tip)
+        edges.push({
+          fromCol: tip.col,
+          toCol: preview.col,
+          fromLane: tip.lane,
+          toLane: layout.currentLane,
+        });
     }
     return { cells, edges };
   }, [drawn, layout, preview, currentBranch.tip]);
@@ -544,7 +552,7 @@ function VersionMap({
     }
     const nextTrack = (band: number, id: string) => {
       const b = wrapped.bands[band];
-      const lastRow = b.rowStart + Math.max(1, b.lanes.length) - 1;
+      const lastRow = b.rowStart + b.rowCount - 1;
       const track = trackOf.get(id) ?? 0;
       const trackY =
         rowTop(lastRow, band) + NODE_H + (LANE_PITCH - NODE_H + BAND_GAP) / 2 + track * 10;
@@ -609,7 +617,9 @@ function VersionMap({
             offset: STEP_GAP,
             stepPosition: bendFraction(
               ((at?.col ?? 0) - from.col) * NODE_PITCH,
-              toLane > from.lane,
+              // A fork drops to a lower row. Rows, not lane numbers: lanes share rows now, so a
+              // higher lane number can sit on a higher row (see `packRows`).
+              (wrapped.at.get(c.id)?.row ?? 0) > (wrapped.at.get(p)?.row ?? 0),
               NODE_PITCH,
               STEP_GAP
             ),

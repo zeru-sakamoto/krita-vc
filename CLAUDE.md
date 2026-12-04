@@ -749,7 +749,10 @@ because timing is per-machine and belongs with the browser, not the repo).
     switch branches.** `main`'s tip isn't always in the drawn set (with "show all lines" off,
     `list_commits` is scoped to *your* tip), so the anchor falls back to the newest drawn commit
     stamped `main`, then to the current tip. Everything else groups by `commit.branch` into lanes
-    1.. in order of first appearance; and **column = generation depth**
+    1.. in order of first appearance (a lane is identity, not a screen row: `versionMap.ts`'s
+    `packRows` lets lanes whose reach, fork and merge columns included, never overlaps share a
+    row, so a connector's fork direction is read from rows, never lane numbers); and
+    **column = generation depth**
     (`1 + max(depth(parents))`), so parallel work on
     two branches lines up in the same column instead of leaving chronological gaps and a merge
     lands one column past the deeper parent. That same depth is the node's **"Version N"** — so

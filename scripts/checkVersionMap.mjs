@@ -167,7 +167,73 @@ const line = (n) => {
   assert.equal(w.at.get("b11").band, band, "the branch stays in one band");
   assert.equal(w.at.get("c9").band, band, "with the version it forked from");
   assert.equal(w.at.get("c12").band, band, "and the version it merged into");
-  assert.equal(w.bands[band].lanes.length, 2, "only that band grows a second row");
+  assert.equal(w.bands[band].rowCount, 2, "only that band grows a second row");
+}
+
+// --- 9. Side lanes that never meet share one row. --------------------------------------------
+// The screenshot case: a one-version experiment off col 1 and another off col 8, both abandoned.
+// Each used to get its own canvas-wide row, so the second hung two rows down under empty space.
+const fork = (cells, edges, id, col, lane, parentCol) => {
+  cells.push({ id, col, lane });
+  edges.push({ fromCol: parentCol, toCol: col, fromLane: 0, toLane: lane });
+};
+const laned = (n) => {
+  const { cells, edges } = line(n);
+  for (const e of edges) Object.assign(e, { fromLane: 0, toLane: 0 });
+  return { cells, edges };
+};
+{
+  const { cells, edges } = laned(17);
+  fork(cells, edges, "a2", 2, 1, 1);
+  fork(cells, edges, "b9", 9, 2, 8);
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.rows, 2, "trunk plus one shared side row");
+  assert.equal(w.at.get("a2").row, 1);
+  assert.equal(w.at.get("b9").row, 1, "the later experiment reuses the free row");
+}
+
+// --- 10. Lanes alive at the same time still get separate rows. --------------------------------
+{
+  const { cells, edges } = laned(12);
+  fork(cells, edges, "a3", 3, 1, 2);
+  cells.push({ id: "a4", col: 4, lane: 1 }, { id: "a5", col: 5, lane: 1 });
+  edges.push(
+    { fromCol: 3, toCol: 4, fromLane: 1, toLane: 1 },
+    { fromCol: 4, toCol: 5, fromLane: 1, toLane: 1 }
+  );
+  fork(cells, edges, "b5", 5, 2, 4); // forks while lane 1 is still going
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.at.get("a3").row, 1);
+  assert.equal(w.at.get("b5").row, 2, "overlapping lanes don't share");
+}
+
+// --- 11. A merge's column counts as the lane's reach; touching at that column is fine. --------
+// Lane 1 runs cols 3-4 and merges into the trunk at col 5. Lane 2 forking off col 5 may share the
+// row (the merge climbs before col 5, the fork drops after it); lane 3 forking off col 4 may not.
+{
+  const { cells, edges } = laned(12);
+  fork(cells, edges, "a3", 3, 1, 2);
+  cells.push({ id: "a4", col: 4, lane: 1 });
+  edges.push(
+    { fromCol: 3, toCol: 4, fromLane: 1, toLane: 1 },
+    { fromCol: 4, toCol: 5, fromLane: 1, toLane: 0 }
+  );
+  fork(cells, edges, "b6", 6, 2, 5);
+  fork(cells, edges, "c5", 5, 3, 4);
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.at.get("b6").row, 1, "starts where lane 1's merge ends");
+  assert.equal(w.at.get("c5").row, 2, "would sit under lane 1's merge connector");
+}
+
+// --- 12. A branch off a side branch hangs below its parent, even with room above. -------------
+{
+  const { cells, edges } = laned(12);
+  fork(cells, edges, "a3", 3, 1, 2);
+  fork(cells, edges, "s4", 4, 2, 3); // off lane 1's a3, not the trunk
+  edges[edges.length - 1].fromLane = 1;
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.at.get("a3").row, 1);
+  assert.equal(w.at.get("s4").row, 2);
 }
 
 // --- 8. Given two equally good cuts, a session break wins. ------------------------------------
@@ -179,4 +245,4 @@ const line = (n) => {
   assert.equal(w.bands[0].end, 11, "the cut lands on the overnight gap, not at exactly 10");
 }
 
-console.log("versionMap layout: 8 cases OK");
+console.log("versionMap layout: 12 cases OK");

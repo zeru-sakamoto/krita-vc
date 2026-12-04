@@ -180,20 +180,26 @@ export interface WrapCell {
   time?: number;
 }
 
-/** A parent→child connection, by column only — all a cut's cost depends on. */
+/** A parent→child connection. A cut's cost needs only the columns; the lanes let row packing see
+ *  where a branch's fork and merge connectors run. Without them a lane is assumed to reach one
+ *  column past its own nodes on each side, which is never tighter than the truth. */
 export interface WrapEdge {
   fromCol: number;
   toCol: number;
+  fromLane?: number;
+  toLane?: number;
 }
 
 export interface WrapBand {
   /** First and last column (inclusive) of the band. */
   start: number;
   end: number;
-  /** The lanes with something in this band, ascending — so the trunk is always the top row, and
-   *  a band with no branches in it is one row tall. */
+  /** The lanes with something in this band, ascending. */
   lanes: number[];
-  /** Absolute row index of this band's first lane. */
+  /** Rows the band takes. Lanes that never meet share a row (see `packRows`), so this can be
+   *  fewer than `lanes.length`; a band with no branches in it is one row tall. */
+  rowCount: number;
+  /** Absolute row index of this band's first row. */
   rowStart: number;
 }
 
@@ -309,16 +315,18 @@ export function wrapVersionMap(
     return spans.length - 1;
   };
 
-  const laneSets = spans.map(() => new Set<number>());
-  for (const c of cells) laneSets[bandOf(c.col)].add(c.lane);
+  const bandCells = spans.map(() => [] as WrapCell[]);
+  for (const c of cells) bandCells[bandOf(c.col)].push(c);
 
   const bands: WrapBand[] = [];
+  const rowOfLane: Map<number, number>[] = [];
   let rows = 0;
   let widest = 0;
   spans.forEach(([start, end], i) => {
-    const lanes = [...laneSets[i]].sort((a, b) => a - b);
-    bands.push({ start, end, lanes, rowStart: rows });
-    rows += Math.max(1, lanes.length);
+    const packed = packRows(bandCells[i], edges, start, end);
+    bands.push({ start, end, lanes: packed.lanes, rowCount: packed.rowCount, rowStart: rows });
+    rowOfLane.push(packed.rowOf);
+    rows += packed.rowCount;
     widest = Math.max(widest, end - start + 1);
   });
 
@@ -326,8 +334,91 @@ export function wrapVersionMap(
   for (const c of cells) {
     const band = bandOf(c.col);
     const b = bands[band];
-    at.set(c.id, { band, x: c.col - b.start, row: b.rowStart + b.lanes.indexOf(c.lane) });
+    at.set(c.id, {
+      band,
+      x: c.col - b.start,
+      row: b.rowStart + (rowOfLane[band].get(c.lane) ?? 0),
+    });
   }
 
   return { bands, at, rows, widest };
+}
+
+/**
+ * Give each lane in one band a row, letting lanes that never meet share one. A lane used to be a
+ * row across the whole canvas, so two one-version experiments forty columns apart stacked two
+ * rows deep and the second hung far below the trunk with nothing above it.
+ *
+ * A lane's reach is its own nodes plus the columns its connectors run to: the version it forked
+ * from and the one it merged into. Two lanes share a row when one's reach ends at or before the
+ * other's begins. Sharing the endpoint column is safe: a merge climbs in the gutter *before* its
+ * target and a fork drops in the gutter *after* its source (`bendFraction`), so the two vertical
+ * runs land in different gutters.
+ *
+ * Lanes are packed left to right into the topmost free row, the classic interval-scheduling
+ * greedy, which uses the fewest rows possible. One extra rule: a lane forked off another side lane
+ * goes below that lane's row, so a branch-of-a-branch still hangs under its parent and its fork
+ * connector keeps bending downward. The trunk keeps the top row.
+ */
+function packRows(
+  cells: WrapCell[],
+  edges: WrapEdge[],
+  start: number,
+  end: number
+): { lanes: number[]; rowCount: number; rowOf: Map<number, number> } {
+  const reach = new Map<number, { lo: number; hi: number }>();
+  for (const c of cells) {
+    const r = reach.get(c.lane);
+    if (r) {
+      r.lo = Math.min(r.lo, c.col);
+      r.hi = Math.max(r.hi, c.col);
+    } else reach.set(c.lane, { lo: c.col, hi: c.col });
+  }
+  const lanes = [...reach.keys()].sort((a, b) => a - b);
+  const rowOf = new Map<number, number>();
+  if (lanes.length === 0) return { lanes, rowCount: 1, rowOf };
+
+  // Widen each reach by its connectors. An edge without lanes can't say which side lane it
+  // serves, so every side lane conservatively reaches one column further each way instead.
+  const parentLane = new Map<number, { lane: number; col: number }>();
+  const laneless = edges.some((e) => e.fromLane === undefined || e.toLane === undefined);
+  for (const e of edges) {
+    if (e.fromLane === undefined || e.toLane === undefined || e.fromLane === e.toLane) continue;
+    const into = reach.get(e.toLane);
+    if (into && e.toCol >= start && e.toCol <= end) {
+      into.lo = Math.min(into.lo, Math.max(start, e.fromCol));
+      const known = parentLane.get(e.toLane);
+      if (!known || e.toCol < known.col)
+        parentLane.set(e.toLane, { lane: e.fromLane, col: e.toCol });
+    }
+    const out = reach.get(e.fromLane);
+    if (out && e.fromCol >= start && e.fromCol <= end)
+      out.hi = Math.max(out.hi, Math.min(end, e.toCol));
+  }
+  if (laneless) {
+    for (const [lane, r] of reach) {
+      if (lane === 0) continue;
+      r.lo = Math.max(start, r.lo - 1);
+      r.hi = Math.min(end, r.hi + 1);
+    }
+  }
+
+  const hasTrunk = reach.has(0);
+  if (hasTrunk) rowOf.set(0, 0);
+  const firstRow = hasTrunk ? 1 : 0;
+  const rowEnds: number[] = []; // rowEnds[r] = rightmost reach so far on row r (side rows only)
+  const side = lanes
+    .filter((l) => l !== 0)
+    .sort((a, b) => reach.get(a)!.lo - reach.get(b)!.lo || a - b);
+  for (const lane of side) {
+    const { lo, hi } = reach.get(lane)!;
+    const parent = parentLane.get(lane)?.lane;
+    let row = parent !== undefined && rowOf.has(parent) ? rowOf.get(parent)! + 1 : firstRow;
+    while (rowEnds[row] !== undefined && rowEnds[row] > lo) row++;
+    rowEnds[row] = hi;
+    rowOf.set(lane, row);
+  }
+  let rowCount = firstRow;
+  for (const r of rowOf.values()) rowCount = Math.max(rowCount, r + 1);
+  return { lanes, rowCount: Math.max(1, rowCount), rowOf };
 }

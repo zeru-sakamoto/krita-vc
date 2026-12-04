@@ -92,6 +92,17 @@ a lane is a y offset. Both agree that lane 0 is the mainline. Three rules carry 
    past the deeper of its parents. A `(lane, col)` collision guard bumps the column. It shouldn't
    fire, but a node stacked invisibly under another would be a nasty failure.
 
+A lane is the branch's identity (its color and name), not a screen row. `wrapVersionMap` turns
+lanes into rows per band (`packRows`), and lanes that never meet share a row. A lane's reach is its
+own nodes plus the version it forked from and the one it merged into. Lanes are packed left to right
+into the topmost row their reach fits, so two abandoned one-version experiments far apart sit on the
+same row under the trunk instead of stacking two deep. Touching at one column is allowed, since a
+merge climbs in the gutter before its target and a fork drops in the gutter after its source. A
+branch forked off a side branch always goes below that branch's row. Because a higher lane number
+can now sit on a higher row, a connector's fork-or-merge direction for `bendFraction` comes from the
+two ends' rows, not their lane numbers. This applies to the unwrapped map too, which is just one
+band.
+
 That same depth is the node's "Version N", so shared ancestors read the same on every lane. For a
 linear history it is identical to `friendly.ts`'s positional `versionNumbers()`, which the legacy
 graph and the Inspector still use. Two lanes can therefore both show "Version 5"; the lane color and
