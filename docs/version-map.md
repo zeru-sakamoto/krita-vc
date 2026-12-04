@@ -103,6 +103,20 @@ can now sit on a higher row, a connector's fork-or-merge direction for `bendFrac
 two ends' rows, not their lane numbers. This applies to the unwrapped map too, which is just one
 band.
 
+When the map wraps, a connector from one band into the next isn't drawn as a line. A short stub runs
+out of the band's last version into a chip naming the version it continues to, and a matching stub
+runs into the next band's first version from a chip naming the version it came from. Clicking either
+chip pans to the other end. Bands read top to bottom like lines of text, so a carriage-return line
+through the gap told you nothing the order didn't, and it was the one connector that had to route
+around every branch row. Each stub is its own lane's color, so these need no lane gradient.
+
+How long a row is comes from Settings → Appearance → "Versions per row" (`lib/mapRowLength.tsx`).
+Auto, the default, sizes rows to the canvas (`chooseWrapCols`). A number is a target, not an exact
+count: `wrapVersionMap` still cuts anywhere from 0.7x to 1.3x of it, preferring a boundary no branch
+crosses and a session break, so "about 10" can come out 7 to 13. An exact count would cut through
+branches. It's a context rather than a `localStorage` read like the Wrap toggle because the map is
+always mounted and has to see a change made in the Settings modal; changing it refits the view.
+
 That same depth is the node's "Version N", so shared ancestors read the same on every lane. For a
 linear history it is identical to `friendly.ts`'s positional `versionNumbers()`, which the legacy
 graph and the Inspector still use. Two lanes can therefore both show "Version 5"; the lane color and

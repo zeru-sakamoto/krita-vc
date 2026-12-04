@@ -7,6 +7,7 @@ import {
   ReactFlow,
   ReactFlowProvider,
   BaseEdge,
+  EdgeLabelRenderer,
   useReactFlow,
   useStore,
   useStoreApi,
@@ -18,6 +19,8 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
+  ArrowElbowDownRight,
+  ArrowElbowLeftDown,
   ArrowLeft,
   ArrowUDownLeft,
   ArrowsClockwise,
@@ -53,6 +56,7 @@ import { useCommitDiff, useCommits } from "../../lib/repoData";
 import { useRepository } from "../../lib/repository";
 import { useArtistMode } from "../../lib/artistMode";
 import { useTour } from "../../lib/tour";
+import { useMapRowLength } from "../../lib/mapRowLength";
 import { assetName, versionLabel } from "../../lib/friendly";
 import { ICON } from "../../lib/iconSize";
 import {
@@ -90,8 +94,9 @@ const MINIMAP_OFFSET_SCALE = 1.5;
 const SHOW_ALL_KEY = "krita-vc:map-show-all";
 /** Whether a long line wraps into stacked bands (see `wrapVersionMap`). Map-local, like the above. */
 const WRAP_KEY = "krita-vc:map-wrap";
-/** Extra space between two wrapped bands, on top of the normal lane gutter — room for the return
- *  line, and enough that a band reads as a new row rather than another branch lane. */
+/** Extra space between two wrapped bands, on top of the normal lane gutter: enough that a band
+ *  reads as a new row rather than another branch lane. Nothing runs through it; bands are joined
+ *  by "continues" markers at their ends (`WrapConnector`). */
 const BAND_GAP = 80;
 /** Most bands the auto-wrap will try. Past this the nodes are big enough anyway. */
 const MAX_BANDS = 12;
@@ -140,20 +145,28 @@ function laneLink(from: number, to: number, y1: number, y2: number): LaneLink {
 // Registered once at module scope — a fresh object here would remount every node each render.
 const NODE_TYPES = { version: VersionNode, preview: PreviewNode };
 
-/** A wrap connector's route: which gutter track it runs along between the two bands. */
+/** What a wrap connector's two ends say and how each is painted. */
 interface WrapEdgeData extends Record<string, unknown> {
-  /** y of the horizontal run in the gap below the source's band. */
-  trackY: number;
-  /** Which track in that gap (0 = first). Later tracks also step their vertical runs outward,
-   *  so two lines wrapping through one gap cross once instead of running on top of each other. */
-  track: number;
+  /** Label on the outgoing end: the version it continues to. */
+  nextLabel: string;
+  /** Label on the incoming end: the version it continues from. */
+  prevLabel: string;
+  /** Each stub is its own lane's color; there's no shared run for a gradient to cover. */
+  fromStroke: string;
+  toStroke: string;
 }
 
+/** How far a wrap stub runs out of its node's connector dot: past the node's edge, into the
+ *  empty space beyond the band's first or last version. */
+const WRAP_STUB = NODE_W / 2 + 20;
+
 /**
- * The line carrying history from the end of one band to the start of the next: out of the source
- * dot to the middle of the gutter on its right, down into the gap below its band, back left along
- * the gap to the gutter before the target, down to the target's spine and in. Like a carriage
- * return, so time keeps reading left→right on every band.
+ * A line from one band into a later one, drawn as two "continues" markers instead of a line: a
+ * stub out of the band's last version ending in a chip naming the next version, and a stub into
+ * the next band's first version starting from a chip naming the one before. Bands already read
+ * top to bottom like lines of text, so the old carriage-return line through the gap said nothing
+ * the order didn't, and it was the one connector that had to route around every branch row.
+ * Clicking either chip pans to the other end.
  */
 function WrapConnector({
   sourceX,
@@ -163,51 +176,68 @@ function WrapConnector({
   data,
   style,
 }: EdgeProps<Edge<WrapEdgeData>>) {
-  const step = NODE_PITCH / 2 + (data?.track ?? 0) * 10;
-  const trackY = data?.trackY ?? (sourceY + targetY) / 2;
-  const path = roundedPath(
-    [
-      [sourceX, sourceY],
-      [sourceX + step, sourceY],
-      [sourceX + step, trackY],
-      [targetX - step, trackY],
-      [targetX - step, targetY],
-      [targetX, targetY],
-    ],
-    16
+  const { setCenter, getZoom } = useReactFlow();
+  const goTo = (x: number, y: number) => void setCenter(x, y, { zoom: getZoom(), duration: 350 });
+  const outEnd = sourceX + WRAP_STUB;
+  const inStart = targetX - WRAP_STUB;
+  const chip = "nodrag nopan gap-1 whitespace-nowrap";
+  return (
+    <>
+      <BaseEdge
+        path={`M${sourceX},${sourceY} H${outEnd}`}
+        style={{ ...style, stroke: data?.fromStroke }}
+      />
+      <BaseEdge
+        path={`M${inStart},${targetY} H${targetX}`}
+        style={{ ...style, stroke: data?.toStroke }}
+      />
+      <EdgeLabelRenderer>
+        <div
+          className="absolute"
+          style={{
+            transform: `translate(0,-50%) translate(${outEnd}px,${sourceY}px)`,
+            pointerEvents: "all",
+          }}
+        >
+          <Tooltip label="Continues on the row below">
+            <Button
+              size="sm"
+              className={chip}
+              aria-label={`Continues on the row below at ${data?.nextLabel ?? "the next version"}`}
+              onClick={() => goTo(targetX, targetY)}
+            >
+              <ArrowElbowLeftDown size={ICON.dense} />
+              {data?.nextLabel}
+            </Button>
+          </Tooltip>
+        </div>
+        <div
+          className="absolute"
+          style={{
+            transform: `translate(-100%,-50%) translate(${inStart}px,${targetY}px)`,
+            pointerEvents: "all",
+          }}
+        >
+          <Tooltip label="Continued from the row above">
+            <Button
+              size="sm"
+              className={chip}
+              aria-label={`Continued from ${data?.prevLabel ?? "the row above"}`}
+              onClick={() => goTo(sourceX, sourceY)}
+            >
+              <ArrowElbowDownRight size={ICON.dense} />
+              {data?.prevLabel}
+            </Button>
+          </Tooltip>
+        </div>
+      </EdgeLabelRenderer>
+    </>
   );
-  return <BaseEdge path={path} style={style} />;
 }
 
 const EDGE_TYPES = { wrap: WrapConnector };
 /** Ordinary connectors are React Flow's smoothstep; only a line wrapping between bands is ours. */
 type MapEdge = BuiltInEdge | Edge<WrapEdgeData, "wrap">;
-
-/** An orthogonal polyline as an SVG path with every corner rounded to `r` (less where a run is
- *  too short to fit it). Same quadratic-corner shape `getSmoothStepPath` draws, so wrap lines and
- *  ordinary connectors bend alike. */
-function roundedPath(pts: [number, number][], r: number): string {
-  let d = `M${pts[0][0]},${pts[0][1]}`;
-  for (let i = 1; i < pts.length - 1; i++) {
-    const [px, py] = pts[i - 1];
-    const [cx, cy] = pts[i];
-    const [nx, ny] = pts[i + 1];
-    const inLen = Math.hypot(cx - px, cy - py);
-    const outLen = Math.hypot(nx - cx, ny - cy);
-    const k = Math.min(r, inLen / 2, outLen / 2);
-    if (k <= 0) {
-      d += ` L${cx},${cy}`;
-      continue;
-    }
-    const ax = cx - ((cx - px) / inLen) * k;
-    const ay = cy - ((cy - py) / inLen) * k;
-    const bx = cx + ((nx - cx) / outLen) * k;
-    const by = cy + ((ny - cy) / outLen) * k;
-    d += ` L${ax},${ay} Q${cx},${cy} ${bx},${by}`;
-  }
-  const [lx, ly] = pts[pts.length - 1];
-  return `${d} L${lx},${ly}`;
-}
 
 /**
  * How many columns a band should be for this canvas: tries 1..MAX_BANDS bands and keeps the one
@@ -429,10 +459,14 @@ function VersionMap({
     setWrapView({ w: width, h: height });
   }, [measured, wrapView, storeApi]);
 
-  const wrapCols = useMemo(
-    () => (wrap && wrapView ? chooseWrapCols(wrapInput.cells, wrapInput.edges, wrapView) : 0),
-    [wrap, wrapView, wrapInput]
-  );
+  // A set "versions per row" (Settings → Appearance) is a target handed straight to the wrap;
+  // Auto (0) sizes rows to the canvas. Either way the Wrap toggle off means one long line.
+  const { rowLength } = useMapRowLength();
+  const wrapCols = useMemo(() => {
+    if (!wrap) return 0;
+    if (rowLength > 0) return rowLength;
+    return wrapView ? chooseWrapCols(wrapInput.cells, wrapInput.edges, wrapView) : 0;
+  }, [wrap, rowLength, wrapView, wrapInput]);
   const wrapped = useMemo(
     () => wrapVersionMap(wrapInput.cells, wrapInput.edges, wrapCols),
     [wrapInput, wrapCols]
@@ -457,6 +491,15 @@ function VersionMap({
     const t = setTimeout(() => void fitView({ padding: FIT_PADDING, duration: 350 }), 30);
     return () => clearTimeout(t);
   }, [fitNonce, fitView]);
+
+  // A new row length reshapes the whole map, so refit to it, like toggling Wrap does. Skips the
+  // first render: the map's own initial fit already covers it.
+  const lastRowLength = useRef(rowLength);
+  useEffect(() => {
+    if (lastRowLength.current === rowLength) return;
+    lastRowLength.current = rowLength;
+    fitAll();
+  }, [rowLength, fitAll]);
 
   const toggleWrap = useCallback(() => {
     setWrap((v) => {
@@ -527,38 +570,9 @@ function VersionMap({
       const w = wrapped.at.get(id);
       return w ? rowTop(w.row, w.band) + SPINE_TOP : 0;
     };
-    // Each band's gap gets its own tracks, one per line wrapping through it, so two wrap lines
-    // through the same gap never draw on top of each other. The trunk's is usually the only one.
-    // Tracks go out in source-row order — the trunk (top row) innermost — which is what keeps
-    // the nesting to a single clean crossing.
-    const trackOf = new Map<string, number>();
-    {
-      const crossing: { id: string; band: number; row: number }[] = [];
-      const consider = (source: string, target: string) => {
-        const s = wrapped.at.get(source);
-        const t = wrapped.at.get(target);
-        if (s && t && s.band !== t.band)
-          crossing.push({ id: `${source}->${target}`, band: s.band, row: s.row });
-      };
-      for (const c of drawn) for (const p of c.parents) consider(p, c.id);
-      if (preview && currentBranch.tip) consider(currentBranch.tip, PREVIEW_ID);
-      crossing.sort((x, y) => x.row - y.row);
-      const used = new Map<number, number>();
-      for (const e of crossing) {
-        const n = used.get(e.band) ?? 0;
-        used.set(e.band, n + 1);
-        trackOf.set(e.id, n);
-      }
-    }
-    const nextTrack = (band: number, id: string) => {
-      const b = wrapped.bands[band];
-      const lastRow = b.rowStart + b.rowCount - 1;
-      const track = trackOf.get(id) ?? 0;
-      const trackY =
-        rowTop(lastRow, band) + NODE_H + (LANE_PITCH - NODE_H + BAND_GAP) / 2 + track * 10;
-      return { trackY, track };
-    };
-    /** A line from one band into a later one, drawn as a carriage return through the gap. */
+    const versionOf = (id: string) =>
+      id === PREVIEW_ID ? (preview?.version ?? 0) : (layout.placed.get(id)?.version ?? 0);
+    /** A line from one band into a later one, drawn as a pair of "continues" markers. */
     const wrapEdge = (
       id: string,
       source: string,
@@ -570,19 +584,18 @@ function VersionMap({
       const s = wrapped.at.get(source);
       const t = wrapped.at.get(target);
       if (!s || !t || s.band === t.band) return null;
-      let stroke = dimLane(laneColor(toLane, layout.currentLane));
-      if (fromLane !== toLane) {
-        const link = laneLink(fromLane, toLane, spineY(source), spineY(target));
-        links.set(link.id, link);
-        stroke = `url(#${link.id})`;
-      }
       return {
         id,
         source,
         target,
         type: "wrap",
-        data: nextTrack(s.band, id),
-        style: { stroke, strokeWidth: 1.5, ...(dashed ? { strokeDasharray: "5 4" } : {}) },
+        data: {
+          nextLabel: versionLabel(versionOf(target)),
+          prevLabel: versionLabel(versionOf(source)),
+          fromStroke: dimLane(laneColor(fromLane, layout.currentLane)),
+          toStroke: dimLane(laneColor(toLane, layout.currentLane)),
+        },
+        style: { strokeWidth: 1.5, ...(dashed ? { strokeDasharray: "5 4" } : {}) },
       };
     };
     for (const c of drawn) {

@@ -234,7 +234,9 @@ around as you switch repos): **Appearance** (Artist-view toggle, a **custom titl
 (`windowChrome.tsx`, default **on** — the window boots with no OS-native chrome; `TopBar` doubles
 as the draggable title bar with its own minimize/maximize/close controls via `@tauri-apps/api/window`,
 and the preference is applied live through `setDecorations`, no restart needed — see the Shell
-section below), an **author name** (`authorName.tsx`, persisted to `localStorage`, sent as the
+section below), the Version Map's **"Versions per row"** (`lib/mapRowLength.tsx`; Auto fits the
+canvas, a number is a 0.7x-1.3x *target* for `wrapVersionMap`'s cuts, never an exact count), an
+**author name** (`authorName.tsx`, persisted to `localStorage`, sent as the
 `author` on new commits/merges/rollbacks, falling back to `"You"`), the theme picker, and "Replay
 tour"), **Performance** (**"Background CPU use"** — app-global, so it renders *outside* the tab's
 artwork gate and is labelled as applying everywhere; see the CPU headroom note below — plus the
