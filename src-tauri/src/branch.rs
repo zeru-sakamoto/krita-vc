@@ -232,6 +232,7 @@ pub fn merge_branch(repo: &mut Repo, source: &str, author: &str) -> Result<Commi
         restored_from: None,
         // Everything a merge records is already stored.
         stored_bytes: Some(0),
+        duration_ms: None,
     };
 
     // Materialize the merged result: apply the commit's own diff onto the current tree.

@@ -19,6 +19,7 @@ pub mod scan;
 pub mod stage;
 pub mod stash;
 pub mod tiles;
+pub mod timings;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -60,6 +61,8 @@ pub fn run() {
             commands::scan_repository,
             commands::commit_snapshot,
             commands::list_commits,
+            commands::read_timings,
+            commands::record_timings,
             commands::list_branches,
             commands::create_branch,
             commands::switch_branch,

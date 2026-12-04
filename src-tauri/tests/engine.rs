@@ -5236,3 +5236,93 @@ fn restore_file_writes_the_version_back() {
     tmp.push(".kvctmp");
     assert!(!std::path::Path::new(&tmp).exists(), "no temp left behind");
 }
+
+// --- operation timings -----------------------------------------------------------------
+
+fn sample(op: &str, ts: f64) -> krita_vc_lib::timings::TimingSample {
+    krita_vc_lib::timings::TimingSample {
+        op: op.into(),
+        ms: 12.5,
+        ts,
+        commit_id: None,
+    }
+}
+
+#[test]
+fn a_commit_records_how_long_it_took_and_the_record_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = init_doc(dir.path());
+    let mut r = repo::Repo::open(&doc).unwrap();
+    std::fs::write(&doc, kra_bytes(1)).unwrap();
+    let c = commit::commit_snapshot(&mut r, "c1", "t").unwrap();
+    assert!(c.duration_ms.is_some(), "a commit times itself");
+
+    let reopened = repo::Repo::open(&doc).unwrap();
+    assert_eq!(reopened.commits[0].duration_ms, c.duration_ms);
+    let stats = commands::compute_storage_stats(&reopened);
+    assert_eq!(stats.per_version[0].save_ms, c.duration_ms);
+}
+
+#[test]
+fn timings_travel_with_the_history_through_a_backup_and_restore() {
+    // The bug this pins: timings lived in the app's localStorage keyed by the artwork's path, so
+    // restoring a backup (or moving the folder) came back with none.
+    let dir = tempfile::tempdir().unwrap();
+    let doc = init_doc(dir.path());
+    let mut r = repo::Repo::open(&doc).unwrap();
+    std::fs::write(&doc, kra_bytes(1)).unwrap();
+    let c = commit::commit_snapshot(&mut r, "c1", "t").unwrap();
+    krita_vc_lib::timings::record(&doc, &[sample("switch", 1.0), sample("diff", 2.0)]).unwrap();
+
+    let out = tempfile::tempdir().unwrap();
+    let zip_path = out.path().join("backup.zip");
+    repo::Repo::export_zip_multi(&[doc.clone()], &zip_path).unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let results = import_all(&zip_path, dest.path());
+    assert!(results[0].error.is_none(), "{:?}", results[0]);
+
+    let restored = dest.path().join("art.kra");
+    assert_eq!(
+        krita_vc_lib::timings::read(&restored),
+        vec![sample("switch", 1.0), sample("diff", 2.0)]
+    );
+    let r2 = repo::Repo::open(&restored).unwrap();
+    assert_eq!(r2.commits[0].duration_ms, c.duration_ms);
+}
+
+#[test]
+fn compares_cannot_push_other_timings_out_and_untracked_art_gets_no_store() {
+    use krita_vc_lib::timings::{read, record, CAP_PER_KIND};
+    let dir = tempfile::tempdir().unwrap();
+    let doc = init_doc(dir.path());
+    record(&doc, &[sample("commit", 0.0)]).unwrap();
+    let diffs: Vec<_> = (1..=CAP_PER_KIND as u32 + 50)
+        .map(|i| sample("diff", i as f64))
+        .collect();
+    record(&doc, &diffs).unwrap();
+    let all = read(&doc);
+    assert_eq!(all.iter().filter(|s| s.op == "diff").count(), CAP_PER_KIND);
+    assert_eq!(
+        all[0],
+        sample("commit", 0.0),
+        "the save survives a flood of compares"
+    );
+    assert_eq!(
+        all.last().unwrap().ts,
+        (CAP_PER_KIND + 50) as f64,
+        "newest compares are kept"
+    );
+
+    // Out-of-order arrivals (the one-time carry-over from localStorage) sort in by time.
+    record(&doc, &[sample("merge", 0.5)]).unwrap();
+    assert_eq!(read(&doc)[1], sample("merge", 0.5));
+
+    let loose = dir.path().join("loose.kra");
+    std::fs::write(&loose, kra_bytes(3)).unwrap();
+    record(&loose, &[sample("diff", 1.0)]).unwrap();
+    assert!(
+        !repo::store_dir_for(&loose).exists(),
+        "a timing never creates a store"
+    );
+    assert!(read(&loose).is_empty());
+}

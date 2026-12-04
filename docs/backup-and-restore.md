@@ -47,6 +47,8 @@ Each folder is the single-document on-disk shape, so plain extraction still prod
 paintings (with the caveat under [Restoring](#restoring)). `skip_in_backup` leaves out `cache/`
 (regenerable, and budgeted at 256 MB per store, the largest disposable chunk), `trash/`,
 `kvc.lock*`, `worktree.json` (the scan's cache of the saved file's hash) and `*.tmp`.
+`timings.json` (the Performance tab's operation timings) is kept, so a restored painting keeps its
+save and compare times.
 
 The `.kra` (already a zip) and the store's objects, packs and chain shards (already zstd) are stored
 in the archive as they are; only the JSON state files and logs are deflated. Every file streams from

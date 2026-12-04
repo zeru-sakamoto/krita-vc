@@ -367,6 +367,24 @@ pub async fn check_repository(
     .await
 }
 
+/// The Performance report's operation timings for this artwork, oldest first (`timings.rs`).
+#[tauri::command]
+pub async fn read_timings(
+    path: String,
+) -> std::result::Result<Vec<crate::timings::TimingSample>, String> {
+    run(move || Ok(crate::timings::read(Path::new(&path)))).await
+}
+
+/// Append timing samples to this artwork's store. Plain `run`, not `run_heavy`: a few hundred
+/// bytes of JSON must never queue behind the diff it is timing.
+#[tauri::command]
+pub async fn record_timings(
+    path: String,
+    samples: Vec<crate::timings::TimingSample>,
+) -> std::result::Result<(), String> {
+    run(move || crate::timings::record(Path::new(&path), &samples)).await
+}
+
 /// Settings knobs a user can see/edit for this repo (cache budget, tile pixel deltas).
 #[tauri::command]
 pub async fn get_repo_config(path: String) -> std::result::Result<Config, String> {
@@ -408,6 +426,9 @@ pub struct VersionRow {
     /// 0 for versions whose objects were all already stored, and for pre-`original_size` history
     /// it may under-count.
     pub stored_bytes: u64,
+    /// [`Commit::duration_ms`]: how long the engine took to save this version. `None` for merges,
+    /// rollbacks and versions from before it was recorded.
+    pub save_ms: Option<u64>,
 }
 
 /// Storage the delta store saves versus naively keeping a full copy of every file per version.
@@ -576,6 +597,7 @@ pub fn compute_storage_stats(repo: &Repo) -> StorageStats {
             stored_bytes: c
                 .stored_bytes
                 .unwrap_or_else(|| replayed.get(&c.id).copied().unwrap_or(0)),
+            save_ms: c.duration_ms,
         });
         trees.insert(c.id.as_str(), tree);
     }

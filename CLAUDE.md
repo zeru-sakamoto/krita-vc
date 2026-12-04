@@ -453,7 +453,7 @@ This is a Tauri 2 app: a React/TypeScript frontend rendered in a native webview,
   - **disk → memory** (`_rebuild_docs`, wrapping switch/discard/stash/pop). Refuses while any open doc is unsaved, then **closes and reopens** each doc whose file changed (mtime/size snapshot — `switch` doesn't report what it rewrote). Drop the reopen and Krita keeps serving the pre-op copy, so the next Ctrl+S silently reverts the operation; drop the refusal and that reopen eats real work — the engine's dirty-tree guard never sees Krita's memory. The reopen sits in a `finally`: a two-step op ("set aside & switch") can fail after its first step rewrote the file, and the error still propagates after the reopen (`test_kvc_client.py` pins it against stub Qt modules).
 
   Consequence to preserve: auto-save makes that refusal rare, so **Discard's confirm is the only thing standing between the artist and losing saved-but-uncommitted work** — saving isn't committing, and the reopen takes the undo history too. Also: checkbox state lives in `VcDocker.checked`, **not** the widget (the poll rebuilds the list and would wipe a tick mid-edit; the rebuild is skipped when the path list is unchanged). `kvc_client.py` blocks the UI thread by design (see its header) — except the **commit**, which the docker runs through `QProcess` (`_run_kvc_async`, argv from the shared `kvc_client.commit_args`) under its busy state, because `subprocess.run` froze Krita for the whole commit (~3 s at 105 MB); the other writes stay synchronous since the document must be reopened after them anyway. See [`krita-plugin/README.md`](krita-plugin/README.md).
-- **Frontend ↔ backend IPC**: Rust functions annotated `#[tauri::command]` (all 40 live in `commands.rs`, e.g. `list_commits`) are exposed to the frontend and called via `invoke("command_name", { args })` from `@tauri-apps/api/core`. New backend functionality should be added as a `#[tauri::command]` in `commands.rs` and registered in `lib.rs`'s `generate_handler!`. The full list is in [`docs/backend-architecture.md`](docs/backend-architecture.md#tauri-command-reference).
+- **Frontend ↔ backend IPC**: Rust functions annotated `#[tauri::command]` (all 42 live in `commands.rs`, e.g. `list_commits`) are exposed to the frontend and called via `invoke("command_name", { args })` from `@tauri-apps/api/core`. New backend functionality should be added as a `#[tauri::command]` in `commands.rs` and registered in `lib.rs`'s `generate_handler!`. The full list is in [`docs/backend-architecture.md`](docs/backend-architecture.md#tauri-command-reference).
 - **Permissions/capabilities**: `src-tauri/capabilities/default.json` declares which Tauri permissions (e.g. `core:default`, `dialog:default`) the main window is allowed to use. Any new Tauri plugin or privileged API needs its permission added here or the call will be rejected at runtime.
 - **Dev server coupling**: `vite.config.ts` hardcodes port `1420` (`strictPort: true`) and `src-tauri/tauri.conf.json`'s `build.devUrl` points at `http://localhost:1420`. These must stay in sync — Tauri's dev shell loads the app from that fixed URL. `src-tauri/` is excluded from Vite's file watcher.
 - **App identity/config**: window size, app identifier (`com.zeru-sakamoto.krita-vc`), and bundle/icon settings live in `src-tauri/tauri.conf.json`.
@@ -475,8 +475,14 @@ presentation helpers in `src/lib/` (`format.ts` timestamps, `friendly.ts` artist
 `svgArt.ts` SVG layer compositing, `tauri.ts` the `inTauri()` shell check the browser-preview
 fallbacks branch on, `theme.tsx` the theme picker + `data-theme` stamp, and `perf.ts` — the
 Performance tab's client-side operation timing, measured as the `invoke` round-trip (what the
-user actually waits through) and capped at the last 100 samples per repo path in `localStorage`,
-because timing is per-machine and belongs with the browser, not the repo).
+user actually waits through) and stored in the artwork's own store as `<store>/timings.json`
+(`timings.rs`, `record_timings`/`read_timings`; newest 100 compares and newest 100 of the rest,
+capped separately because the Version Map's compares otherwise pushed every save time out), so
+timings move with the history through a folder move or a backup — they used to sit in
+`localStorage` keyed by path and were lost on both; `useTimings` carries any still there into the
+store once. Each version's own save time is additionally in its record, `Commit::duration_ms`
+(stamped by `commit_selected` after `Repo::flush_chains` writes the shards early, so the kvc CLI's
+saves get one too), surfaced as `VersionRow.saveMs` and preferred by the card).
 
 - **Shell** (`src/components/shell/`): `AppShell.tsx` splits on the selected repository — a
   welcome state when none is selected (fresh install), else `RepoShell` owns layout + view state

@@ -9,7 +9,7 @@ see [performance.md](performance.md). This page is about the metrics UI.
 Two independent streams of data feed the tab, each measured in the one place that can see it
 honestly.
 
-## Operation timing: client-side, in `localStorage`
+## Operation timing: client-side, stored with the history
 
 Durations (commit, branch switch, merge, diff) are measured on the frontend as the `invoke` round
 trip, not in Rust. That's deliberate: it captures the whole wait the user sits through (IPC, the
@@ -21,14 +21,29 @@ because the diff path is split across `commit_diff` (the fast first paint) and t
   records a `{ op, ms, ts, commitId? }` sample when it succeeds (a failure rethrows without
   recording, so a fast error can't skew the averages), and returns the resolved value. `meta(value)`
   pulls extra fields, such as the resulting commit id, off the resolved value into the sample.
-  `readTimings` and `summarizeTimings` read the samples back, and `timingByCommit(samples)` collapses
-  them to `{ saveMs, compareMs }` per commit id (the latest wins) for the per-version cards.
-- Samples are kept in `localStorage["krita-vc:perf:<repoPath>"]`, capped at the last 100 per
-  painting. Timing belongs to the machine, so it lives with the browser, not in the store.
+  `useTimings(repoPath, nonce)` and `summarizeTimings` read the samples back, and
+  `timingByCommit(samples)` collapses them to `{ saveMs, compareMs }` per commit id (the latest
+  wins) for the per-version cards.
+- Samples are kept in the painting's own store, `<store>/timings.json`
+  ([`src-tauri/src/timings.rs`](../src-tauri/src/timings.rs), through the cheap `record_timings` /
+  `read_timings` commands), so they move with the history through a folder move and a backup and
+  restore. They used to live in `localStorage["krita-vc:perf:<repoPath>"]`, which a restore or a
+  move left behind; `useTimings` carries any samples still there into the store once, then removes
+  the key. The file keeps the newest 100 compares and, separately, the newest 100 of everything
+  else: with one shared cap, browsing the Version Map (one compare per version drawn) pushed every
+  save time out. It's telemetry, not history: writes skip the damaged-history gate, an
+  unreadable file reads as empty, and a timing for an untracked file never creates a store.
+- **Each version's save time is also in its own record.** `commit_selected` stamps
+  `Commit::duration_ms` (the engine's time from reading the artwork to its objects and chain shards
+  being fsynced; `Repo::flush_chains` runs that half of `save` early so it lands in the time), and
+  `repo_storage_stats` returns it as `VersionRow.saveMs`. The card prefers it to the app's sample,
+  since it survives anything the history does and also covers versions saved from the Krita docker.
+  It reads a little lower than a round trip would. Merges, rollbacks and versions from before the
+  field fall back to the app's sample.
 - Three call sites are wrapped, with no signature changes elsewhere:
   - **Commit**: `ChangesPanel.doCommit`, around `invoke("commit_snapshot", …)`. `commit_snapshot`
     returns the new `Commit`, so `meta: (c) => ({ commitId: c.id })` ties the sample to its version.
-    That's the Save time on each card.
+    It's the Save time on a card only when the version has no `saveMs` of its own.
   - **Switch and merge** (and create and delete): `repository.tsx`'s `branchMutation`, with the
     operation label derived from the command name through `BRANCH_OP`.
   - **Diff**: `useCommitDiff` and `useWorkingDiff` in [`repoData.ts`](../src/lib/repoData.ts). Only
@@ -43,11 +58,11 @@ and `rollback` as sources of save time. A plain `commit` is authoritative, and m
 only fill the save slot when there's no commit sample, so a fast-forward merge can't overwrite a
 version's real commit time.
 
-Diffs don't bump `refreshNonce`, so new diff samples appear the next time the panel mounts or after
-any write, not live. A version's Save or Compare time reads "—" until you've done that operation in
-the app on this machine (a version you've never opened has no Compare time). This refresh on mount
-only applies to the samples, which are a cheap `localStorage` read that `PerformancePanel`
-recomputes every time it mounts. The storage figures below don't recompute on mount at all.
+A sample is written after the operation's own refresh has already fired, so `useTimings` also
+reloads whenever `perf.ts` reports a sample landing for that painting. A version's Compare time
+reads "—" until it has been compared in the app (a version you've never opened has none). The
+samples are re-read every time `PerformancePanel` mounts, a cheap file read; the storage figures
+below don't recompute on mount at all.
 
 ## Storage savings: backend, forward-only
 
@@ -130,11 +145,13 @@ The new backend command is registered in the `generate_handler!` list in `src-ta
 
 | Concern | Location |
 | --- | --- |
-| Timing helper and `localStorage` | `src/lib/perf.ts` (`timed`, `readTimings`, `summarizeTimings`, `timingByCommit`) |
+| Timing helper | `src/lib/perf.ts` (`timed`, `useTimings`, `summarizeTimings`, `timingByCommit`) |
+| Timing file in the store | `src-tauri/src/timings.rs` (`record`, `read`), commands `record_timings` / `read_timings` |
+| Per-version save time | `Commit::duration_ms` (`repo.rs`), set in `commit.rs`'s `commit_selected` |
 | Timed call sites | `src/components/vcs/ChangesPanel.tsx`, `src/lib/repository.tsx`, `src/lib/repoData.ts` |
 | Storage stats hook and types | `src/lib/repoData.ts` (`useStorageStats`, `StorageStats`, `VersionRow`) |
 | Storage figures and per-version attribution | `src-tauri/src/commands.rs` (`compute_storage_stats`, `object_size_map`, `stored_bytes_by_commit`, `repo_storage_stats`) |
 | The `original_size` field | `src-tauri/src/repo.rs`, set in `commit.rs` and `branch.rs` |
 | Panel UI | `src/components/vcs/PerformancePanel.tsx` |
 | Tab wiring | `src/components/shell/ActivityBar.tsx`, `Sidebar.tsx` |
-| Tests | `src-tauri/tests/engine.rs` (`commit_records_original_size_*`, `storage_stats_sums_per_version_*`) |
+| Tests | `src-tauri/tests/engine.rs` (`commit_records_original_size_*`, `storage_stats_sums_per_version_*`, `a_commit_records_how_long_*`, `timings_travel_with_the_history_*`, `compares_cannot_push_other_timings_out_*`) |

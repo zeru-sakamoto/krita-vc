@@ -461,6 +461,12 @@ export interface VersionRow {
   originalBytes: number;
   /** On-disk bytes this version added to the delta store (first-reference attribution). */
   storedBytes: number;
+  /**
+   * How long the engine took to save this version, from its history record — so it survives a
+   * move or a restore, and exists for saves made from the Krita docker. Absent for merges,
+   * restores and versions from before it was recorded.
+   */
+  saveMs?: number | null;
 }
 
 /** Shape of the `repo_storage_stats` command (serde camelCase) — feeds the Performance tab. */
