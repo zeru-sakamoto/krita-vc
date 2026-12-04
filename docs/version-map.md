@@ -92,6 +92,31 @@ a lane is a y offset. Both agree that lane 0 is the mainline. Three rules carry 
    past the deeper of its parents. A `(lane, col)` collision guard bumps the column. It shouldn't
    fire, but a node stacked invisibly under another would be a nasty failure.
 
+A lane is the branch's identity (its color and name), not a screen row. `wrapVersionMap` turns
+lanes into rows per band (`packRows`), and lanes that never meet share a row. A lane's reach is its
+own nodes plus the version it forked from and the one it merged into. Lanes are packed left to right
+into the topmost row their reach fits, so two abandoned one-version experiments far apart sit on the
+same row under the trunk instead of stacking two deep. Touching at one column is allowed, since a
+merge climbs in the gutter before its target and a fork drops in the gutter after its source. A
+branch forked off a side branch always goes below that branch's row. Because a higher lane number
+can now sit on a higher row, a connector's fork-or-merge direction for `bendFraction` comes from the
+two ends' rows, not their lane numbers. This applies to the unwrapped map too, which is just one
+band.
+
+When the map wraps, a connector from one band into the next isn't drawn as a line. A short stub runs
+out of the band's last version into a chip naming the version it continues to, and a matching stub
+runs into the next band's first version from a chip naming the version it came from. Clicking either
+chip pans to the other end. Bands read top to bottom like lines of text, so a carriage-return line
+through the gap told you nothing the order didn't, and it was the one connector that had to route
+around every branch row. Each stub is its own lane's color, so these need no lane gradient.
+
+How long a row is comes from Settings → Appearance → "Versions per row" (`lib/mapRowLength.tsx`).
+Auto, the default, sizes rows to the canvas (`chooseWrapCols`). A number is a target, not an exact
+count: `wrapVersionMap` still cuts anywhere from 0.7x to 1.3x of it, preferring a boundary no branch
+crosses and a session break, so "about 10" can come out 7 to 13. An exact count would cut through
+branches. It's a context rather than a `localStorage` read like the Wrap toggle because the map is
+always mounted and has to see a change made in the Settings modal; changing it refits the view.
+
 That same depth is the node's "Version N", so shared ancestors read the same on every lane. For a
 linear history it is identical to `friendly.ts`'s positional `versionNumbers()`, which the legacy
 graph and the Inspector still use. Two lanes can therefore both show "Version 5"; the lane color and
@@ -194,6 +219,23 @@ barely visible grid with no per-theme values, and the two light themes override 
 `--color-border`. It mixes toward `--color-text-muted`, not toward black. Mixing toward black made
 the grid vanish on True Black, whose `--color-bg` is already `#000` and can't get darker. Any
 replacement has to mix toward a contrasting token for the same reason.
+
+The grid is a set of nested sub-grids (`ZoomGrid` in `VersionMapPanel.tsx`), like zooming out of
+graph paper. Each cell holds a 4×4 block of smaller cells, starting from 24 units, and line weight
+never changes. A tier fades in as its cells grow from 6px to 20px on screen, then shifts toward a
+stronger "major" color over the next subdivision step. Zooming out, the finest tier fades away,
+the one above it becomes the minor lines, and a new major tier appears above that. Zooming in,
+24-unit cells subdivide the same way. Everything follows the zoom continuously, so nothing pops.
+This replaced a single fixed 24-unit gap, which shrank to under 5px at the 20% minimum zoom and
+packed into a moiré on large maps. Tiers line up because React Flow's `Lines` pattern draws a line
+on every multiple of the gap, so every coarse line is also a fine one.
+
+Every connector dot sits on a grid crossing. The grid is anchored on a node's dot through React
+Flow's `offset` (`gridOffset`), and every distance between two dots is a whole multiple of the
+coarsest tier, `GRID_SNAP` (96 units): the column pitch is 3 of them, the lane pitch 4 and the gap
+between wrapped bands 1. That's also why no tier coarser than 96 is drawn, since it would cut
+between nodes. At the 20% minimum zoom a 96-unit cell is still about 19px on screen. Change a pitch
+and the dots fall off the lines, so keep them multiples of `GRID_SNAP`.
 
 ## Zoom, level of detail and the minimap
 

@@ -4,6 +4,8 @@ pub mod commands;
 pub mod commit;
 pub mod cpu;
 pub mod delta;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub mod discord;
 pub mod diskspace;
 pub mod error;
 pub mod gc;
@@ -17,6 +19,7 @@ pub mod scan;
 pub mod stage;
 pub mod stash;
 pub mod tiles;
+pub mod timings;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -58,6 +61,8 @@ pub fn run() {
             commands::scan_repository,
             commands::commit_snapshot,
             commands::list_commits,
+            commands::read_timings,
+            commands::record_timings,
             commands::list_branches,
             commands::create_branch,
             commands::switch_branch,
@@ -83,6 +88,7 @@ pub fn run() {
             commands::set_repo_config,
             commands::repo_storage_stats,
             commands::set_cpu_budget,
+            commands::set_discord_presence,
             commands::get_store_root,
             commands::set_store_root,
         ])

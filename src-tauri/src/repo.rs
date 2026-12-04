@@ -1358,6 +1358,14 @@ pub struct Commit {
     /// the report still has to rebuild by replaying their manifests.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stored_bytes: Option<u64>,
+    /// How long saving this version took, in milliseconds: the engine's own time from reading the
+    /// artwork to its new objects and chain shards being on disk (the few small state files and
+    /// the log line written after are left out — they can't be timed into the line they write).
+    /// Kept in the record rather than with the app so it travels with the history through a move
+    /// or a backup, and so versions saved from the Krita docker get one too. `None` for merges,
+    /// rollbacks and versions from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 /// Work set aside off to the side of history — see [`crate::stash`].
@@ -1921,6 +1929,18 @@ impl Repo {
             self.write_branches()?;
         }
         write_json_with_backup(&kvc.join("stashes.json"), &self.stashes)?;
+        Ok(())
+    }
+
+    /// The heavy half of [`Repo::save`] — new chain shards, written and fsynced — run early so a
+    /// commit can time it into its own record ([`Commit::duration_ms`]). Same order `save` would
+    /// write them in (before the log line naming them), and `save` then finds nothing dirty.
+    pub fn flush_chains(&mut self) -> Result<()> {
+        self.ensure_writable()?;
+        self.chains.set_aside_unreadable()?;
+        if self.chains.has_dirty() {
+            self.chains.flush()?;
+        }
         Ok(())
     }
 

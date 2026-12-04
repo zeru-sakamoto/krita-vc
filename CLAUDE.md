@@ -234,7 +234,9 @@ around as you switch repos): **Appearance** (Artist-view toggle, a **custom titl
 (`windowChrome.tsx`, default **on** — the window boots with no OS-native chrome; `TopBar` doubles
 as the draggable title bar with its own minimize/maximize/close controls via `@tauri-apps/api/window`,
 and the preference is applied live through `setDecorations`, no restart needed — see the Shell
-section below), an **author name** (`authorName.tsx`, persisted to `localStorage`, sent as the
+section below), the Version Map's **"Versions per row"** (`lib/mapRowLength.tsx`; Auto fits the
+canvas, a number is a 0.7x-1.3x *target* for `wrapVersionMap`'s cuts, never an exact count), an
+**author name** (`authorName.tsx`, persisted to `localStorage`, sent as the
 `author` on new commits/merges/rollbacks, falling back to `"You"`), the theme picker, and "Replay
 tour"), **Performance** (**"Background CPU use"** — app-global, so it renders *outside* the tab's
 artwork gate and is labelled as applying everywhere; see the CPU headroom note below — plus the
@@ -451,10 +453,11 @@ This is a Tauri 2 app: a React/TypeScript frontend rendered in a native webview,
   - **disk → memory** (`_rebuild_docs`, wrapping switch/discard/stash/pop). Refuses while any open doc is unsaved, then **closes and reopens** each doc whose file changed (mtime/size snapshot — `switch` doesn't report what it rewrote). Drop the reopen and Krita keeps serving the pre-op copy, so the next Ctrl+S silently reverts the operation; drop the refusal and that reopen eats real work — the engine's dirty-tree guard never sees Krita's memory. The reopen sits in a `finally`: a two-step op ("set aside & switch") can fail after its first step rewrote the file, and the error still propagates after the reopen (`test_kvc_client.py` pins it against stub Qt modules).
 
   Consequence to preserve: auto-save makes that refusal rare, so **Discard's confirm is the only thing standing between the artist and losing saved-but-uncommitted work** — saving isn't committing, and the reopen takes the undo history too. Also: checkbox state lives in `VcDocker.checked`, **not** the widget (the poll rebuilds the list and would wipe a tick mid-edit; the rebuild is skipped when the path list is unchanged). `kvc_client.py` blocks the UI thread by design (see its header) — except the **commit**, which the docker runs through `QProcess` (`_run_kvc_async`, argv from the shared `kvc_client.commit_args`) under its busy state, because `subprocess.run` froze Krita for the whole commit (~3 s at 105 MB); the other writes stay synchronous since the document must be reopened after them anyway. See [`krita-plugin/README.md`](krita-plugin/README.md).
-- **Frontend ↔ backend IPC**: Rust functions annotated `#[tauri::command]` (all 39 live in `commands.rs`, e.g. `list_commits`) are exposed to the frontend and called via `invoke("command_name", { args })` from `@tauri-apps/api/core`. New backend functionality should be added as a `#[tauri::command]` in `commands.rs` and registered in `lib.rs`'s `generate_handler!`. The full list is in [`docs/backend-architecture.md`](docs/backend-architecture.md#tauri-command-reference).
+- **Frontend ↔ backend IPC**: Rust functions annotated `#[tauri::command]` (all 42 live in `commands.rs`, e.g. `list_commits`) are exposed to the frontend and called via `invoke("command_name", { args })` from `@tauri-apps/api/core`. New backend functionality should be added as a `#[tauri::command]` in `commands.rs` and registered in `lib.rs`'s `generate_handler!`. The full list is in [`docs/backend-architecture.md`](docs/backend-architecture.md#tauri-command-reference).
 - **Permissions/capabilities**: `src-tauri/capabilities/default.json` declares which Tauri permissions (e.g. `core:default`, `dialog:default`) the main window is allowed to use. Any new Tauri plugin or privileged API needs its permission added here or the call will be rejected at runtime.
 - **Dev server coupling**: `vite.config.ts` hardcodes port `1420` (`strictPort: true`) and `src-tauri/tauri.conf.json`'s `build.devUrl` points at `http://localhost:1420`. These must stay in sync — Tauri's dev shell loads the app from that fixed URL. `src-tauri/` is excluded from Vite's file watcher.
 - **App identity/config**: window size, app identifier (`com.zeru-sakamoto.krita-vc`), and bundle/icon settings live in `src-tauri/tauri.conf.json`.
+- **Discord status** (`src-tauri/src/discord.rs`, desktop-only): an opt-in "Playing Krita Version Control" status, off by default (Settings → Appearance, `src/lib/discordPresence.tsx`) because it's the one thing that lets anything about the user leave the machine. Local IPC to the running Discord client on its own thread, since every call blocks. It sends only the app's logo (`LOGO_ASSET`, the Discord application icon's CDN URL; the app has no Art Assets, so update the URL's hash if the icon is ever replaced) and a launch-time timer, never an artwork name. `publish` reads Discord's reply after each `set_activity` (the crate doesn't), or replies pile up in the pipe across the 30 s refreshes.
 - **Single instance**: `tauri-plugin-single-instance` is registered first in `lib.rs` (desktop targets only). A second launch exits at once and the running app unminimizes, shows and focuses its `main` window; the identifier above is what the plugin keys on.
 
 Recommended editor setup (from README): VS Code with the Tauri and rust-analyzer extensions (already listed in `.vscode/extensions.json`).
@@ -472,8 +475,14 @@ presentation helpers in `src/lib/` (`format.ts` timestamps, `friendly.ts` artist
 `svgArt.ts` SVG layer compositing, `tauri.ts` the `inTauri()` shell check the browser-preview
 fallbacks branch on, `theme.tsx` the theme picker + `data-theme` stamp, and `perf.ts` — the
 Performance tab's client-side operation timing, measured as the `invoke` round-trip (what the
-user actually waits through) and capped at the last 100 samples per repo path in `localStorage`,
-because timing is per-machine and belongs with the browser, not the repo).
+user actually waits through) and stored in the artwork's own store as `<store>/timings.json`
+(`timings.rs`, `record_timings`/`read_timings`; newest 100 compares and newest 100 of the rest,
+capped separately because the Version Map's compares otherwise pushed every save time out), so
+timings move with the history through a folder move or a backup — they used to sit in
+`localStorage` keyed by path and were lost on both; `useTimings` carries any still there into the
+store once. Each version's own save time is additionally in its record, `Commit::duration_ms`
+(stamped by `commit_selected` after `Repo::flush_chains` writes the shards early, so the kvc CLI's
+saves get one too), surfaced as `VersionRow.saveMs` and preferred by the card).
 
 - **Shell** (`src/components/shell/`): `AppShell.tsx` splits on the selected repository — a
   welcome state when none is selected (fresh install), else `RepoShell` owns layout + view state
@@ -522,6 +531,18 @@ because timing is per-machine and belongs with the browser, not the repo).
   unmounts on `transitionend`, and its `footer` is a render prop so a Cancel animates like an
   Escape). Type sizes come from the six `text-*` tokens and icon sizes from `ICON`
   (`src/lib/iconSize.ts`) — an arbitrary `text-[Npx]` or a literal `size={N}` is a bug.
+  **Layout shift**: a row whose children appear, vanish or resize takes `ref={shiftLayout}`
+  (`src/lib/layoutShift.ts`, a React 19 ref callback with cleanup — no hook), which FLIP-glides
+  its direct children with `transform` only (`--ease-in-out`, `--dur-normal`; an appearing child
+  fades/scales in). Nested tracked rows are measured as **one system** against the outermost
+  one (never composed per level as rigid blocks, which pushed a flush-right button into its
+  header's padding whenever a box beside it resized), and a resized item moves by its steadiest
+  edge (min of left/right/centre delta). No glide starts outside the outermost tracked row's
+  content box, so that row must be the one with the visible edge (why `StatusBar`/`ActivityBar`
+  track their `footer`/`nav` too). Rows resized from outside don't animate. `Modal` also eases its
+  own **height** when its content changes (`glideHeight`, triggered by body mutations — the
+  sanctioned exception to transform-only motion, reasoning in DESIGN.md). See
+  DESIGN.md → Motion System → Layout shift.
   Two app-wide pieces live in `src/lib/` rather than here because neither is a control:
   **`toast.tsx`** is a single-slot global toast (`ToastProvider` in `App.tsx`, `useToast().show`;
   a new `show` replaces the old one — a low-frequency manual action like a backup needs a brief
@@ -737,7 +758,10 @@ because timing is per-machine and belongs with the browser, not the repo).
     switch branches.** `main`'s tip isn't always in the drawn set (with "show all lines" off,
     `list_commits` is scoped to *your* tip), so the anchor falls back to the newest drawn commit
     stamped `main`, then to the current tip. Everything else groups by `commit.branch` into lanes
-    1.. in order of first appearance; and **column = generation depth**
+    1.. in order of first appearance (a lane is identity, not a screen row: `versionMap.ts`'s
+    `packRows` lets lanes whose reach, fork and merge columns included, never overlaps share a
+    row, so a connector's fork direction is read from rows, never lane numbers); and
+    **column = generation depth**
     (`1 + max(depth(parents))`), so parallel work on
     two branches lines up in the same column instead of leaving chronological gaps and a merge
     lands one column past the deeper parent. That same depth is the node's **"Version N"** — so
@@ -816,6 +840,14 @@ because timing is per-machine and belongs with the browser, not the repo).
     `--color-border`. **It mixes toward `--color-text-muted`, not toward black** — mixing toward
     black made the grid vanish on True Black, whose `--color-bg` is already `#000` and cannot get
     darker. Any replacement must stay a mix toward a *contrasting* token for the same reason.
+    The grid is **nested sub-grids** (`ZoomGrid`): 4×4 subdivision from a 24-unit cell, fixed
+    line weight, each tier fading in by its on-screen cell size and strengthening toward a
+    major color as finer tiers appear — continuous in the zoom, so zooming reads as stepping out
+    of graph paper. A single fixed gap shrank to <5px at minimum zoom and read as a moiré.
+    **Every connector dot sits on a grid crossing**: the grid is anchored on a dot via React
+    Flow's `offset` (`gridOffset`), and `NODE_PITCH`/`LANE_PITCH`/`BAND_GAP` are whole multiples
+    of `GRID_SNAP` (96), the coarsest tier drawn. Keep them multiples or the dots drift off the
+    lines (`scripts/checkVersionMap.mjs` hardcodes `NODE_PITCH`, so update it too).
   - Opening a version unmounts the *canvas* (not the panel — see "mounted once" below), which
     would come back at the origin (i.e. scrolled to the *oldest* version). The viewport is stashed
     in a ref on the way out and handed back as `defaultViewport` on the way in.

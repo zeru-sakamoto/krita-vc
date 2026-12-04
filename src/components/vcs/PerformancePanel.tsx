@@ -3,8 +3,8 @@ import { useRepository } from "../../lib/repository";
 import { useArtistMode } from "../../lib/artistMode";
 import type { StorageStats, VersionRow } from "../../lib/repoData";
 import {
-  readTimings,
   summarizeTimings,
+  useTimings,
   timingByCommit,
   type CommitTiming,
   type PerfOp,
@@ -153,7 +153,9 @@ function VersionCard({
         </div>
       )}
       <div className="mt-2 grid grid-cols-2 gap-x-4 border-t border-border/50 pt-2">
-        <Stat label={artistMode ? "Save" : "Save time"} value={timing?.saveMs} />
+        {/* The record's own time first: it's the one that survives a move or a restore. The app's
+            sample fills in for merges, restores and versions saved before it was recorded. */}
+        <Stat label={artistMode ? "Save" : "Save time"} value={row.saveMs ?? timing?.saveMs} />
         <Stat label={artistMode ? "Compare" : "Compare time"} value={timing?.compareMs} />
       </div>
     </div>
@@ -161,7 +163,8 @@ function VersionCard({
 }
 
 /**
- * Performance report: how long operations take (measured client-side, from localStorage) and
+ * Performance report: how long operations take (measured client-side, kept in the artwork's
+ * history folder so they survive a move or a restore — see `lib/perf.ts`) and
  * how much disk the delta store saves versus a full copy of every file per version. `stats`/
  * `loading` come from `AppShell`'s hoisted `useStorageStats` call, not fetched here — this view
  * mounts/unmounts on every switch to/from Performance, and re-running `repo_storage_stats` on
@@ -182,7 +185,7 @@ export function PerformancePanel({
   const { artistMode } = useArtistMode();
   const path = current?.path ?? "";
 
-  const samples = useMemo(() => readTimings(path), [path, refreshNonce]);
+  const samples = useTimings(path, refreshNonce);
   const summary = useMemo(() => summarizeTimings(samples), [samples]);
   const byCommit = useMemo(() => timingByCommit(samples), [samples]);
 
@@ -250,9 +253,7 @@ export function PerformancePanel({
             );
           })}
         </div>
-        <div className="mt-2 text-micro text-text-muted">
-          Average time · measured on this device
-        </div>
+        <div className="mt-2 text-micro text-text-muted">Average time · last 100 operations</div>
       </div>
 
       {/* Per-version cards — the only scroll region */}

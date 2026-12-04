@@ -6,21 +6,29 @@ import {
   Panel,
   ReactFlow,
   ReactFlowProvider,
+  BaseEdge,
+  EdgeLabelRenderer,
   useReactFlow,
   useStore,
+  useStoreApi,
   type BuiltInEdge,
+  type Edge,
+  type EdgeProps,
   type Node,
   type Viewport,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 import {
+  ArrowElbowDownRight,
+  ArrowElbowLeftDown,
   ArrowLeft,
+  ArrowUDownLeft,
   ArrowsClockwise,
   ArrowsOut,
   CaretDown,
-  CaretLineRight,
   GitBranch,
   GitMerge,
+  GpsFix,
   MapTrifold,
   Plus,
   SidebarSimple,
@@ -48,15 +56,31 @@ import { useCommitDiff, useCommits } from "../../lib/repoData";
 import { useRepository } from "../../lib/repository";
 import { useArtistMode } from "../../lib/artistMode";
 import { useTour } from "../../lib/tour";
+import { useMapRowLength } from "../../lib/mapRowLength";
 import { assetName, versionLabel } from "../../lib/friendly";
 import { ICON } from "../../lib/iconSize";
-import { bendFraction, buildVersionMap } from "../../lib/versionMap";
+import {
+  bendFraction,
+  buildVersionMap,
+  wrapVersionMap,
+  type WrapCell,
+  type WrapEdge,
+  type WrappedMap,
+} from "../../lib/versionMap";
 import type { Branch, Commit } from "../../types";
+import { shiftLayout } from "../../lib/layoutShift";
 
-/** Horizontal pitch between node columns (node width + gutter). */
-const NODE_PITCH = NODE_W + 72;
-/** Vertical pitch between branch lanes — a node's nominal height plus a gutter. */
-const LANE_PITCH = NODE_H + 60;
+/** Background grid: the finest cell at 100% zoom in flow units, and how many sub-cells span one
+ *  cell of the tier above. GRID_SNAP is the coarsest tier drawn, and every distance between two
+ *  connector dots (column pitch, lane pitch, band gap) is a whole multiple of it, so with the grid
+ *  anchored on a dot (`ZoomGrid`) every dot on the map sits on a line crossing. */
+const GRID_GAP = 24;
+const GRID_SUBDIV = 4;
+const GRID_SNAP = GRID_GAP * GRID_SUBDIV; // 96
+/** Horizontal pitch between node columns (node width + gutter), snapped to the grid. */
+const NODE_PITCH = 3 * GRID_SNAP; // NODE_W + 80
+/** Vertical pitch between branch lanes (a node's nominal height plus a gutter), snapped to the grid. */
+const LANE_PITCH = 4 * GRID_SNAP; // NODE_H + 104
 /** How far a connector runs straight off its handle before it may bend. Deliberately small (and
  *  *not* the gutter half-width): `getSmoothStepPath` drops a gap point only when it lands exactly
  *  on the bend x, and float error in the measured handle positions meant it sometimes didn't —
@@ -75,6 +99,14 @@ const MINIMAP_OFFSET_SCALE = 1.5;
 /** Whether the map draws every branch or just the one you're on. Map-local, so it's a plain
  *  localStorage read rather than another app-wide context (cf. artistMode/legacyHistory). */
 const SHOW_ALL_KEY = "krita-vc:map-show-all";
+/** Whether a long line wraps into stacked bands (see `wrapVersionMap`). Map-local, like the above. */
+const WRAP_KEY = "krita-vc:map-wrap";
+/** Extra space between two wrapped bands, on top of the normal lane gutter: enough that a band
+ *  reads as a new row rather than another branch lane. Nothing runs through it; bands are joined
+ *  by "continues" markers at their ends (`WrapConnector`). */
+const BAND_GAP = GRID_SNAP;
+/** Most bands the auto-wrap will try. Past this the nodes are big enough anyway. */
+const MAX_BANDS = 12;
 
 // Version Map's own lane palette — separate from graph.ts's LANE_COLORS (whose positional
 // lane-0-is-accent is a fixed convention for the legacy History graph). Reuses theme-tuned status
@@ -98,17 +130,157 @@ function laneColor(lane: number, currentLane: number): string {
 function dimLane(color: string): string {
   return `color-mix(in srgb, ${color} 55%, var(--color-bg))`;
 }
-/** The y a lane's spine runs at, in flow coordinates — shared by the gradient defs below. */
-function laneY(lane: number): number {
-  return lane * LANE_PITCH + SPINE_TOP;
+/** Top edge of a row, in flow coordinates. With wrapping off there's one band and the row is the
+ *  lane's index among the lanes drawn. */
+function rowTop(row: number, band: number): number {
+  return row * LANE_PITCH + band * BAND_GAP;
 }
-/** Gradient id for a connector between two lanes. */
-function laneGradientId(from: number, to: number): string {
-  return `kvc-lane-${from}-${to}`;
+/** A lane-crossing connector's gradient: which two lanes' colors, between which two spine y's.
+ *  Keyed by the y's as well as the lanes because the same lane pair sits at different heights in
+ *  different bands. */
+interface LaneLink {
+  id: string;
+  from: number;
+  to: number;
+  y1: number;
+  y2: number;
+}
+function laneLink(from: number, to: number, y1: number, y2: number): LaneLink {
+  return { id: `kvc-lane-${from}-${to}-${Math.round(y1)}-${Math.round(y2)}`, from, to, y1, y2 };
 }
 
 // Registered once at module scope — a fresh object here would remount every node each render.
 const NODE_TYPES = { version: VersionNode, preview: PreviewNode };
+
+/** What a wrap connector's two ends say and how each is painted. */
+interface WrapEdgeData extends Record<string, unknown> {
+  /** Label on the outgoing end: the version it continues to. */
+  nextLabel: string;
+  /** Label on the incoming end: the version it continues from. */
+  prevLabel: string;
+  /** Each stub is its own lane's color; there's no shared run for a gradient to cover. */
+  fromStroke: string;
+  toStroke: string;
+}
+
+/** How far a wrap stub runs out of its node's connector dot: past the node's edge, into the
+ *  empty space beyond the band's first or last version. */
+const WRAP_STUB = NODE_W / 2 + 20;
+
+/**
+ * A line from one band into a later one, drawn as two "continues" markers instead of a line: a
+ * stub out of the band's last version ending in a chip naming the next version, and a stub into
+ * the next band's first version starting from a chip naming the one before. Bands already read
+ * top to bottom like lines of text, so the old carriage-return line through the gap said nothing
+ * the order didn't, and it was the one connector that had to route around every branch row.
+ * Clicking either chip pans to the other end.
+ */
+function WrapConnector({
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  data,
+  style,
+}: EdgeProps<Edge<WrapEdgeData>>) {
+  const { setCenter, getZoom } = useReactFlow();
+  const goTo = (x: number, y: number) => void setCenter(x, y, { zoom: getZoom(), duration: 350 });
+  const outEnd = sourceX + WRAP_STUB;
+  const inStart = targetX - WRAP_STUB;
+  const chip = "nodrag nopan gap-1 whitespace-nowrap";
+  return (
+    <>
+      <BaseEdge
+        path={`M${sourceX},${sourceY} H${outEnd}`}
+        style={{ ...style, stroke: data?.fromStroke }}
+      />
+      <BaseEdge
+        path={`M${inStart},${targetY} H${targetX}`}
+        style={{ ...style, stroke: data?.toStroke }}
+      />
+      <EdgeLabelRenderer>
+        <div
+          className="absolute"
+          style={{
+            transform: `translate(0,-50%) translate(${outEnd}px,${sourceY}px)`,
+            pointerEvents: "all",
+          }}
+        >
+          <Tooltip label="Continues on the row below">
+            <Button
+              size="sm"
+              className={chip}
+              aria-label={`Continues on the row below at ${data?.nextLabel ?? "the next version"}`}
+              onClick={() => goTo(targetX, targetY)}
+            >
+              <ArrowElbowLeftDown size={ICON.dense} />
+              {data?.nextLabel}
+            </Button>
+          </Tooltip>
+        </div>
+        <div
+          className="absolute"
+          style={{
+            transform: `translate(-100%,-50%) translate(${inStart}px,${targetY}px)`,
+            pointerEvents: "all",
+          }}
+        >
+          <Tooltip label="Continued from the row above">
+            <Button
+              size="sm"
+              className={chip}
+              aria-label={`Continued from ${data?.prevLabel ?? "the row above"}`}
+              onClick={() => goTo(sourceX, sourceY)}
+            >
+              <ArrowElbowDownRight size={ICON.dense} />
+              {data?.prevLabel}
+            </Button>
+          </Tooltip>
+        </div>
+      </EdgeLabelRenderer>
+    </>
+  );
+}
+
+const EDGE_TYPES = { wrap: WrapConnector };
+/** Ordinary connectors are React Flow's smoothstep; only a line wrapping between bands is ours. */
+type MapEdge = BuiltInEdge | Edge<WrapEdgeData, "wrap">;
+
+/**
+ * How many columns a band should be for this canvas: tries 1..MAX_BANDS bands and keeps the one
+ * whose fit-to-screen zoom is largest — i.e. the biggest nodes once the whole history is on
+ * screen. Prefers fewer bands when the gain is marginal, and never wraps a history that already
+ * fits at 100%. Returns 0 for "don't wrap".
+ */
+function chooseWrapCols(
+  cells: WrapCell[],
+  edges: WrapEdge[],
+  view: { w: number; h: number }
+): number {
+  if (cells.length === 0 || view.w <= 0 || view.h <= 0) return 0;
+  const zoomFor = (m: WrappedMap) => {
+    const w = m.widest * NODE_PITCH - (NODE_PITCH - NODE_W);
+    const h = m.rows * LANE_PITCH - (LANE_PITCH - NODE_H) + (m.bands.length - 1) * BAND_GAP;
+    return Math.min(1, view.w / w, view.h / h);
+  };
+  let minCol = Infinity;
+  let maxCol = -Infinity;
+  for (const c of cells) {
+    minCol = Math.min(minCol, c.col);
+    maxCol = Math.max(maxCol, c.col);
+  }
+  const total = maxCol - minCol + 1;
+  const tries: { cols: number; zoom: number }[] = [
+    { cols: 0, zoom: zoomFor(wrapVersionMap(cells, edges, 0)) },
+  ];
+  for (let k = 2; k <= Math.min(MAX_BANDS, total); k++) {
+    const cols = Math.ceil(total / k);
+    tries.push({ cols, zoom: zoomFor(wrapVersionMap(cells, edges, cols)) });
+  }
+  const best = Math.max(...tries.map((t) => t.zoom));
+  // First (fewest bands) within 5% of the best: an extra band that barely helps isn't worth it.
+  return tries.find((t) => t.zoom >= best * 0.95)?.cols ?? 0;
+}
 
 /** Node id of the pending-changes preview. Can never collide with a commit id. */
 const PREVIEW_ID = "__preview__";
@@ -170,6 +342,14 @@ function VersionMap({
   // Pick-a-version mode: the action bar asked for a starting point, so the next node click
   // forks a branch there instead of opening the diff viewer.
   const [picking, setPicking] = useState(false);
+  const [wrap, setWrap] = useState(() => localStorage.getItem(WRAP_KEY) !== "0");
+  // The canvas size the wrap was chosen for. Deliberately a snapshot, not live: re-choosing on
+  // every resize would reflow the whole map under the cursor while you drag a window edge. It's
+  // taken once the canvas is first measured and again whenever "Fit all versions" is pressed.
+  const [wrapView, setWrapView] = useState<{ w: number; h: number } | null>(null);
+  const [fitNonce, setFitNonce] = useState(0);
+  const storeApi = useStoreApi();
+  const measured = useStore((s) => s.width > 0 && s.height > 0);
   const { fitView, setCenter, getViewport } = useReactFlow();
   const actions = useBranchActions({ currentBranch: currentBranch.name, onShowChanges });
   const { active: tourActive } = useTour();
@@ -250,6 +430,92 @@ function VersionMap({
     return { col: col + 1, version: tip.version + 1 };
   }, [dirty, drawn.length, currentBranch.tip, layout]);
 
+  // --- Wrapping: the (col, lane) grid → bands stacked top to bottom (lib/versionMap.ts). ------
+  const wrapInput = useMemo(() => {
+    const cells: WrapCell[] = drawn.map((c) => {
+      const at = layout.placed.get(c.id);
+      return { id: c.id, col: at?.col ?? 1, lane: at?.lane ?? 0, time: Date.parse(c.timestamp) };
+    });
+    const edges: WrapEdge[] = [];
+    for (const c of drawn) {
+      const to = layout.placed.get(c.id);
+      const toCol = to?.col ?? 1;
+      const toLane = to?.lane ?? 0;
+      for (const p of c.parents) {
+        const from = layout.placed.get(p);
+        if (from) edges.push({ fromCol: from.col, toCol, fromLane: from.lane, toLane });
+      }
+    }
+    if (preview) {
+      cells.push({ id: PREVIEW_ID, col: preview.col, lane: layout.currentLane });
+      const tip = currentBranch.tip ? layout.placed.get(currentBranch.tip) : undefined;
+      if (tip)
+        edges.push({
+          fromCol: tip.col,
+          toCol: preview.col,
+          fromLane: tip.lane,
+          toLane: layout.currentLane,
+        });
+    }
+    return { cells, edges };
+  }, [drawn, layout, preview, currentBranch.tip]);
+
+  useEffect(() => {
+    if (!measured || wrapView) return;
+    const { width, height } = storeApi.getState();
+    setWrapView({ w: width, h: height });
+  }, [measured, wrapView, storeApi]);
+
+  // A set "versions per row" (Settings → Appearance) is a target handed straight to the wrap;
+  // Auto (0) sizes rows to the canvas. Either way the Wrap toggle off means one long line.
+  const { rowLength } = useMapRowLength();
+  const wrapCols = useMemo(() => {
+    if (!wrap) return 0;
+    if (rowLength > 0) return rowLength;
+    return wrapView ? chooseWrapCols(wrapInput.cells, wrapInput.edges, wrapView) : 0;
+  }, [wrap, rowLength, wrapView, wrapInput]);
+  const wrapped = useMemo(
+    () => wrapVersionMap(wrapInput.cells, wrapInput.edges, wrapCols),
+    [wrapInput, wrapCols]
+  );
+  const posOf = useCallback(
+    (id: string) => {
+      const w = wrapped.at.get(id);
+      return w ? { x: w.x * NODE_PITCH, y: rowTop(w.row, w.band) } : { x: 0, y: 0 };
+    },
+    [wrapped]
+  );
+
+  // Re-choose the wrap for the canvas as it is *now*, then fit once the new layout is in. The
+  // timeout lets React Flow take the new node positions into its store before fitView reads them.
+  const fitAll = useCallback(() => {
+    const { width, height } = storeApi.getState();
+    if (width > 0 && height > 0) setWrapView({ w: width, h: height });
+    setFitNonce((n) => n + 1);
+  }, [storeApi]);
+  useEffect(() => {
+    if (fitNonce === 0) return;
+    const t = setTimeout(() => void fitView({ padding: FIT_PADDING, duration: 350 }), 30);
+    return () => clearTimeout(t);
+  }, [fitNonce, fitView]);
+
+  // A new row length reshapes the whole map, so refit to it, like toggling Wrap does. Skips the
+  // first render: the map's own initial fit already covers it.
+  const lastRowLength = useRef(rowLength);
+  useEffect(() => {
+    if (lastRowLength.current === rowLength) return;
+    lastRowLength.current = rowLength;
+    fitAll();
+  }, [rowLength, fitAll]);
+
+  const toggleWrap = useCallback(() => {
+    setWrap((v) => {
+      localStorage.setItem(WRAP_KEY, v ? "0" : "1");
+      return !v;
+    });
+    fitAll();
+  }, [fitAll]);
+
   const nodes = useMemo<Node<VersionNodeData | PreviewNodeData>[]>(
     () =>
       drawn.map((commit) => {
@@ -258,7 +524,7 @@ function VersionMap({
         return {
           id: commit.id,
           type: "version",
-          position: { x: (at?.col ?? 1) * NODE_PITCH, y: lane * LANE_PITCH },
+          position: posOf(commit.id),
           // Both dimensions are required: the MiniMap reads them off this object (see NODE_H).
           width: NODE_W,
           height: NODE_H,
@@ -276,7 +542,7 @@ function VersionMap({
           },
         };
       }),
-    [drawn, layout, repoPath, openId, onNodeClick, currentBranch.tip]
+    [drawn, layout, repoPath, openId, onNodeClick, currentBranch.tip, posOf]
   );
 
   const allNodes = useMemo<Node<VersionNodeData | PreviewNodeData>[]>(() => {
@@ -286,7 +552,7 @@ function VersionMap({
       {
         id: PREVIEW_ID,
         type: "preview",
-        position: { x: preview.col * NODE_PITCH, y: layout.currentLane * LANE_PITCH },
+        position: posOf(PREVIEW_ID),
         width: NODE_W,
         height: NODE_H,
         data: {
@@ -298,23 +564,65 @@ function VersionMap({
         },
       },
     ];
-  }, [nodes, preview, layout.currentLane, currentBranch.name, picking, onShowChanges]);
+  }, [nodes, preview, layout.currentLane, currentBranch.name, picking, onShowChanges, posOf]);
 
   // Edges come from `parents`, not from adjacency — so a merge commit's second parent draws its
   // own line into whichever lane it came from. Since both handles sit on the connector dot, one
   // edge is the *entire* line between two versions: through the source node, the gutter, and the
   // target node, with nothing else drawing any part of it.
   const { edges, laneLinks } = useMemo(() => {
-    const out: BuiltInEdge[] = [];
-    const links = new Set<string>(); // "from-to" lane pairs needing a gradient
+    const out: MapEdge[] = [];
+    const links = new Map<string, LaneLink>(); // lane-crossing connectors needing a gradient
+    const spineY = (id: string) => {
+      const w = wrapped.at.get(id);
+      return w ? rowTop(w.row, w.band) + SPINE_TOP : 0;
+    };
+    const versionOf = (id: string) =>
+      id === PREVIEW_ID ? (preview?.version ?? 0) : (layout.placed.get(id)?.version ?? 0);
+    /** A line from one band into a later one, drawn as a pair of "continues" markers. */
+    const wrapEdge = (
+      id: string,
+      source: string,
+      target: string,
+      fromLane: number,
+      toLane: number,
+      dashed: boolean
+    ): MapEdge | null => {
+      const s = wrapped.at.get(source);
+      const t = wrapped.at.get(target);
+      if (!s || !t || s.band === t.band) return null;
+      return {
+        id,
+        source,
+        target,
+        type: "wrap",
+        data: {
+          nextLabel: versionLabel(versionOf(target)),
+          prevLabel: versionLabel(versionOf(source)),
+          fromStroke: dimLane(laneColor(fromLane, layout.currentLane)),
+          toStroke: dimLane(laneColor(toLane, layout.currentLane)),
+        },
+        style: { strokeWidth: 1.5, ...(dashed ? { strokeDasharray: "5 4" } : {}) },
+      };
+    };
     for (const c of drawn) {
       const at = layout.placed.get(c.id);
       for (const p of c.parents) {
         const from = layout.placed.get(p);
         if (!from) continue;
         const toLane = at?.lane ?? 0;
+        const across = wrapEdge(`${p}->${c.id}`, p, c.id, from.lane, toLane, false);
+        if (across) {
+          out.push(across);
+          continue;
+        }
         const crosses = from.lane !== toLane;
-        if (crosses) links.add(`${from.lane}-${toLane}`);
+        let gradient = "";
+        if (crosses) {
+          const link = laneLink(from.lane, toLane, spineY(p), spineY(c.id));
+          links.set(link.id, link);
+          gradient = `url(#${link.id})`;
+        }
         out.push({
           id: `${p}->${c.id}`,
           source: p,
@@ -329,16 +637,16 @@ function VersionMap({
             offset: STEP_GAP,
             stepPosition: bendFraction(
               ((at?.col ?? 0) - from.col) * NODE_PITCH,
-              toLane > from.lane,
+              // A fork drops to a lower row. Rows, not lane numbers: lanes share rows now, so a
+              // higher lane number can sit on a higher row (see `packRows`).
+              (wrapped.at.get(c.id)?.row ?? 0) > (wrapped.at.get(p)?.row ?? 0),
               NODE_PITCH,
               STEP_GAP
             ),
             borderRadius: 16,
           },
           style: {
-            stroke: crosses
-              ? `url(#${laneGradientId(from.lane, toLane)})`
-              : dimLane(laneColor(toLane, layout.currentLane)),
+            stroke: crosses ? gradient : dimLane(laneColor(toLane, layout.currentLane)),
             strokeWidth: 1.5,
           },
         });
@@ -347,43 +655,55 @@ function VersionMap({
     // The dashed run out to the pending-changes preview. Same lane as its parent, so it needs no
     // bend and no lane gradient — just the spine's color, dashed.
     if (preview && currentBranch.tip && layout.placed.has(currentBranch.tip)) {
-      out.push({
-        id: `${currentBranch.tip}->${PREVIEW_ID}`,
-        source: currentBranch.tip,
-        target: PREVIEW_ID,
-        type: "smoothstep",
-        style: {
-          stroke: dimLane(laneColor(layout.currentLane, layout.currentLane)),
-          strokeWidth: 1.5,
-          strokeDasharray: "5 4",
-        },
-      });
+      const lane = layout.currentLane;
+      const tipLane = layout.placed.get(currentBranch.tip)?.lane ?? lane;
+      const across = wrapEdge(
+        `${currentBranch.tip}->${PREVIEW_ID}`,
+        currentBranch.tip,
+        PREVIEW_ID,
+        tipLane,
+        lane,
+        true
+      );
+      if (across) out.push(across);
+      else
+        out.push({
+          id: `${currentBranch.tip}->${PREVIEW_ID}`,
+          source: currentBranch.tip,
+          target: PREVIEW_ID,
+          type: "smoothstep",
+          style: {
+            stroke: dimLane(laneColor(layout.currentLane, layout.currentLane)),
+            strokeWidth: 1.5,
+            strokeDasharray: "5 4",
+          },
+        });
     }
-    return { edges: out, laneLinks: [...links] };
-  }, [drawn, layout, preview, currentBranch.tip]);
+    return { edges: out, laneLinks: [...links.values()] };
+  }, [drawn, layout, preview, currentBranch.tip, wrapped]);
 
-  // The current branch's tip, which with lanes on is no longer just the rightmost node.
-  const tipAt = currentBranch.tip ? (layout.placed.get(currentBranch.tip) ?? null) : null;
-  const tipCol = tipAt?.col ?? null;
-  const tipLane = tipAt?.lane ?? 0;
-  // With unsaved changes the preview node *is* the newest thing on the line, so that's what
-  // "latest" means.
-  const latestCol = preview?.col ?? tipCol;
-  const latestLane = preview ? layout.currentLane : tipLane;
+  // The current branch's tip, which with lanes on is no longer just the rightmost node. With
+  // unsaved changes the preview node *is* the newest thing on the line, so that's what "latest"
+  // means.
+  const latestId = preview
+    ? PREVIEW_ID
+    : currentBranch.tip && layout.placed.has(currentBranch.tip)
+      ? currentBranch.tip
+      : null;
+  const latestPos = latestId ? posOf(latestId) : null;
+  const latestX = latestPos?.x ?? null;
+  const latestY = latestPos?.y ?? null;
   const jumpToLatest = useCallback(() => {
-    if (latestCol == null) return;
-    setCenter(latestCol * NODE_PITCH + NODE_W / 2, latestLane * LANE_PITCH + SPINE_TOP, {
-      zoom: 1,
-      duration: 350,
-    });
-  }, [latestCol, latestLane, setCenter]);
+    if (latestX == null || latestY == null) return;
+    setCenter(latestX + NODE_W / 2, latestY + SPINE_TOP, { zoom: 1, duration: 350 });
+  }, [latestX, latestY, setCenter]);
 
-  // Land on the newest version, and follow it when a new one is committed.
+  // Land on the newest version, and follow it when a new one is committed (or the wrap moves it).
   useEffect(() => {
-    if (latestCol == null) return;
+    if (latestX == null) return;
     const t = setTimeout(jumpToLatest, 0); // after React Flow has measured the nodes
     return () => clearTimeout(t);
-  }, [latestCol, jumpToLatest]);
+  }, [latestX, latestY, jumpToLatest]);
 
   const openCommit = openId ? (drawn.find((c) => c.id === openId) ?? null) : null;
 
@@ -419,7 +739,7 @@ function VersionMap({
           drawn.length > 0 ? (
             // Its own `gap-2` container: PanelHeader's `actions` slot spaces at `gap-1`, and this
             // row's switch + divider + readout + chips need the wider rhythm the header gave them.
-            <div className="flex items-center gap-2">
+            <div ref={shiftLayout} className="flex items-center gap-2">
               {otherBranches > 0 && (
                 // Wrapper rather than a `tourId` prop on Switch: the tour only needs a rect, and
                 // every other map target is a plain `data-tour-id` too.
@@ -444,6 +764,20 @@ function VersionMap({
                   />
                 </span>
               )}
+              {/* Prototype toggle for the wrapped layout, so it can be compared against the
+                  single line. */}
+              <Switch
+                active={wrap}
+                size="sm"
+                icon={ArrowUDownLeft}
+                text="Wrap"
+                label={
+                  wrap
+                    ? "Lay every version out on one long line"
+                    : "Wrap a long line into rows to fill the screen"
+                }
+                onClick={toggleWrap}
+              />
               <IconButton
                 icon={ArrowsClockwise}
                 label="Rescan for changes"
@@ -456,13 +790,9 @@ function VersionMap({
                   padding, not as teaching. `gap-2` reproduces what the header was giving them. */}
               <span data-tour-id="map-view-controls" className="flex items-center gap-2">
                 <ZoomReadout />
+                <IconButton icon={ArrowsOut} label="Fit all versions" onClick={fitAll} />
                 <IconButton
-                  icon={ArrowsOut}
-                  label="Fit all versions"
-                  onClick={() => void fitView({ padding: FIT_PADDING, duration: 350 })}
-                />
-                <IconButton
-                  icon={CaretLineRight}
+                  icon={GpsFix}
                   label={artistMode ? "Jump to the newest version" : "Jump to the tip"}
                   onClick={jumpToLatest}
                 />
@@ -496,6 +826,7 @@ function VersionMap({
             nodes={allNodes}
             edges={edges}
             nodeTypes={NODE_TYPES}
+            edgeTypes={EDGE_TYPES}
             // Positions are computed; the canvas pans, the nodes never move.
             nodesDraggable={false}
             nodesConnectable={false}
@@ -517,12 +848,7 @@ function VersionMap({
             proOptions={{ hideAttribution: true }}
             className="[&_.react-flow\\_\\_pane]:cursor-grab [&_.react-flow\\_\\_pane.dragging]:cursor-grabbing"
           >
-            <Background
-              variant={BackgroundVariant.Lines}
-              gap={24}
-              size={1}
-              color="var(--color-grid)"
-            />
+            <ZoomGrid />
             <MiniMap
               pannable
               zoomable
@@ -602,7 +928,10 @@ function MapActionBar({
     // the bar pans the canvas underneath. Panel itself already re-enables pointer events, which
     // is why MinimapViewport has to opt back *out*.
     <Panel position="top-left" className="nopan !top-3 !left-3">
-      <div className="raised flex items-center gap-1 rounded-panel border border-border bg-surface-2 p-1">
+      <div
+        ref={shiftLayout}
+        className="raised flex items-center gap-1 rounded-panel border border-border bg-surface-2 p-1"
+      >
         {picking ? (
           <>
             <span className="px-2 text-dense text-text">
@@ -811,30 +1140,97 @@ function MinimapViewport({ nodes }: { nodes: Node[] }) {
  * shares with the spine before the bend invisible. An `objectBoundingBox` gradient would smear
  * the transition across the entire path and tint that shared stretch.
  */
-function LaneGradients({ links, currentLane }: { links: string[]; currentLane: number }) {
+function LaneGradients({ links, currentLane }: { links: LaneLink[]; currentLane: number }) {
   if (links.length === 0) return null;
   return (
     <svg aria-hidden className="pointer-events-none absolute h-0 w-0">
       <defs>
-        {links.map((key) => {
-          const [from, to] = key.split("-").map(Number);
-          return (
-            <linearGradient
-              key={key}
-              id={laneGradientId(from, to)}
-              gradientUnits="userSpaceOnUse"
-              x1="0"
-              y1={laneY(from)}
-              x2="0"
-              y2={laneY(to)}
-            >
-              <stop offset="0" style={{ stopColor: dimLane(laneColor(from, currentLane)) }} />
-              <stop offset="1" style={{ stopColor: dimLane(laneColor(to, currentLane)) }} />
-            </linearGradient>
-          );
-        })}
+        {links.map(({ id, from, to, y1, y2 }) => (
+          <linearGradient
+            key={id}
+            id={id}
+            gradientUnits="userSpaceOnUse"
+            x1="0"
+            y1={y1}
+            x2="0"
+            y2={y2}
+          >
+            <stop offset="0" style={{ stopColor: dimLane(laneColor(from, currentLane)) }} />
+            <stop offset="1" style={{ stopColor: dimLane(laneColor(to, currentLane)) }} />
+          </linearGradient>
+        ))}
       </defs>
     </svg>
+  );
+}
+
+/** On-screen spacing (px) at which a tier is invisible / fully faded in. */
+const GRID_FADE_FROM_PX = 6;
+const GRID_FADE_TO_PX = 20;
+/** How many tiers can be on screen at once (finest visible one and the ones above it). */
+const GRID_TIERS = 4;
+/** Minor lines are the theme's grid colour; a tier strengthens toward this as its cells grow. */
+const GRID_MAJOR_COLOR = "color-mix(in srgb, var(--color-grid) 80%, var(--color-text-muted))";
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+/** Coarsest tier: the one whose cell is GRID_SNAP. Anything coarser wouldn't divide the pitches
+ *  and would cut between nodes; at the 20% minimum zoom GRID_SNAP is still ~19px on screen. */
+const GRID_MAX_LEVEL = Math.round(Math.log(GRID_SNAP / GRID_GAP) / Math.log(GRID_SUBDIV));
+
+/** React Flow's `offset` for a Lines grid of `gap` that puts a line through flow coordinate `at`:
+ *  its pattern draws each line at `gap / 2 - offset` past a multiple of the gap. A zero offset is
+ *  falsy and makes React Flow fall back to its own (1px-shifted) default, so 0 becomes `gap`. */
+function gridOffset(gap: number, at: number): number {
+  const o = (((gap / 2 - at) % gap) + gap) % gap;
+  return o || gap;
+}
+
+/**
+ * The canvas grid as nested sub-grids, like zooming out of graph paper: every cell holds a
+ * GRID_SUBDIV × GRID_SUBDIV block of smaller cells. Line weight never changes. As you zoom
+ * out, the finest tier fades away once its cells get too small to read, and the tier above
+ * it, drawn stronger, takes over as the "minor" lines while a new major tier comes in above.
+ * A single fixed gap shrank to under 5px at minimum zoom and read as a moiré on large maps.
+ *
+ * Everything is continuous in the zoom, so nothing pops. Tiers line up because React Flow's
+ * Lines pattern puts a line on every multiple of the gap, so each coarse line is also a fine
+ * one; coarser tiers render last so their stronger colour sits on top where they coincide.
+ */
+function ZoomGrid() {
+  const zoom = useStore((s) => s.transform[2]);
+  // The finest tier still worth drawing: the first whose cells clear GRID_FADE_FROM_PX. It can
+  // go below level 0, so zooming in subdivides GRID_GAP cells too.
+  const first = Math.ceil(Math.log(GRID_FADE_FROM_PX / (GRID_GAP * zoom)) / Math.log(GRID_SUBDIV));
+  const count = Math.max(1, Math.min(GRID_TIERS, GRID_MAX_LEVEL - first + 1));
+  const tiers = Array.from({ length: count }, (_, i) => {
+    const level = Math.min(first + i, GRID_MAX_LEVEL);
+    const gap = GRID_GAP * GRID_SUBDIV ** level;
+    const px = gap * zoom;
+    // Fade in as the cells grow past the readable minimum...
+    const opacity = clamp01((px - GRID_FADE_FROM_PX) / (GRID_FADE_TO_PX - GRID_FADE_FROM_PX));
+    // ...and strengthen toward the major colour over the next subdivision step, so a tier
+    // reads as "minor" when it's the finest on screen and "major" once a finer one appears.
+    const emphasis = clamp01(Math.log(px / GRID_FADE_TO_PX) / Math.log(GRID_SUBDIV));
+    const color = `color-mix(in srgb, var(--color-grid) ${Math.round((1 - emphasis) * 100)}%, ${GRID_MAJOR_COLOR})`;
+    return { level, gap, opacity, color };
+  });
+  return (
+    <>
+      {tiers
+        .filter((t) => t.opacity > 0)
+        .map((t) => (
+          <Background
+            key={t.level}
+            id={`grid-${t.level}`}
+            variant={BackgroundVariant.Lines}
+            gap={t.gap}
+            // Anchored on a node's connector dot; see GRID_SNAP for why that lands on all of them.
+            offset={[gridOffset(t.gap, NODE_W / 2), gridOffset(t.gap, SPINE_TOP)]}
+            color={t.color}
+            style={{ opacity: t.opacity }}
+          />
+        ))}
+    </>
   );
 }
 

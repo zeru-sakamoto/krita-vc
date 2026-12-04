@@ -8,6 +8,7 @@ import {
   Gauge,
   HardDrive,
   PaintBrush,
+  Rows,
   ShieldCheck,
   Trash,
   User as UserIcon,
@@ -40,7 +41,9 @@ import { useOnboarding } from "../../lib/onboarding";
 import { inTauri } from "../../lib/tauri";
 import { useWindowChrome } from "../../lib/windowChrome";
 import { useLegacyHistory } from "../../lib/legacyHistory";
+import { MAP_ROW_LENGTHS, useMapRowLength } from "../../lib/mapRowLength";
 import { CPU_BUDGETS, useCpuBudget } from "../../lib/cpuBudget";
+import { useDiscordPresence } from "../../lib/discordPresence";
 import type { Repository, Stash } from "../../types";
 
 type SettingsCategory = "appearance" | "performance" | "storage" | "stash";
@@ -215,6 +218,8 @@ function AppearanceSettings({
         active={legacyHistory}
         onToggle={toggleLegacyHistory}
       />
+      <DiscordPresenceRow />
+      <MapRowLengthRow />
       <label className="mt-2 block">
         {/* Leading icon per section label — the row anatomy the Storage and Performance tabs
             already use. One dialog, one grammar. */}
@@ -273,6 +278,43 @@ function AppearanceSettings({
         <Button onClick={onReplayWelcome}>Replay welcome</Button>
       </div>
     </>
+  );
+}
+
+/** Reads and writes its own context, like `CpuBudgetRow`. Off by default; the copy says who sees it. */
+function DiscordPresenceRow() {
+  const { enabled, toggle } = useDiscordPresence();
+  return (
+    <ToggleRow
+      label="Show in Discord status"
+      detail="While the app is open, your Discord friends see you're using Krita Version Control. Your artwork names are never shared."
+      active={enabled}
+      onToggle={toggle}
+    />
+  );
+}
+
+/** Reads and writes its own context, like `CpuBudgetRow`, so the modal needn't plumb it through. */
+function MapRowLengthRow() {
+  const { rowLength, setRowLength } = useMapRowLength();
+  return (
+    <div className="mt-2 mb-3">
+      <span className="mb-1 flex items-center gap-1.5 text-dense text-text-muted">
+        <Rows size={ICON.inline} />
+        Versions per row
+      </span>
+      <Slider
+        value={rowLength}
+        onChange={setRowLength}
+        options={MAP_ROW_LENGTHS.map((n) => ({ value: n, label: n === 0 ? "Auto" : String(n) }))}
+        ariaLabel="Versions per row on the version map"
+      />
+      <span className="mt-1.5 block text-caption text-text-muted">
+        {rowLength === 0
+          ? "When the version map wraps, it picks the row length that fits your window best."
+          : `When the version map wraps, rows hold about ${rowLength} versions. A row may run a little shorter or longer so it ends between sessions instead of in the middle of a branch.`}
+      </span>
+    </div>
   );
 }
 

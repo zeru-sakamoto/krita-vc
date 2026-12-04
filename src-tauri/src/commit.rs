@@ -32,6 +32,7 @@ pub fn commit_selected(
 ) -> Result<Commit> {
     // `save()` would refuse anyway; refusing here skips storing the whole document first.
     repo.ensure_writable()?;
+    let started = std::time::Instant::now();
     // `keep_bytes`: changed files hand their just-read buffers straight to the commit below
     // (budgeted — see `scan::RETAIN_BUDGET`), so a big .kra isn't read twice per commit.
     let mut changes = scan::scan_detailed(repo, true)?;
@@ -86,6 +87,10 @@ pub fn commit_selected(
         return Err(KvcError::Nothing);
     }
 
+    // The shards go to disk now rather than inside `save()`, so their write lands in the time.
+    repo.flush_chains()?;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
     let timestamp = crate::repo::now_iso();
     let parents: Vec<String> = repo
         .branches
@@ -105,6 +110,7 @@ pub fn commit_selected(
         files,
         restored_from: None,
         stored_bytes: Some(repo.added_bytes),
+        duration_ms: Some(duration_ms),
     };
     repo.commits.push(commit.clone());
     repo.branches.set_tip(&id);
@@ -572,6 +578,7 @@ pub fn rollback_to_commit(repo: &mut Repo, commit_id: &str, author: &str) -> Res
         restored_from: Some(commit_id.to_string()),
         // Everything a rollback records is already stored.
         stored_bytes: Some(0),
+        duration_ms: None,
     };
     repo.commits.push(commit.clone());
     repo.branches.set_tip(&id);

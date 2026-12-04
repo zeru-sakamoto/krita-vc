@@ -10,7 +10,7 @@
 
 import assert from "node:assert/strict";
 import { Position, getSmoothStepPath } from "@xyflow/system";
-import { bendFraction, buildVersionMap } from "../src/lib/versionMap.ts";
+import { SESSION_GAP_MS, bendFraction, buildVersionMap, wrapVersionMap } from "../src/lib/versionMap.ts";
 
 /** `commits` is newest-first, matching what `useCommits` hands the map. */
 const commit = (id, parents, branch) => ({
@@ -95,7 +95,7 @@ const branch = (name, tip, current) => ({ name, tip, kind: current ? "current" :
 // measured handle positions carry float error, so on the far end it sometimes didn't. The stray
 // point a hair from the corner collapsed that corner's radius to ~0: one bend round, one square.
 {
-  const PITCH = 280; // NODE_W + 72
+  const PITCH = 288; // NODE_PITCH (3 * GRID_SNAP)
   const GAP = 20; // STEP_GAP
   const RADIUS = 16;
   for (const [label, dx, fork] of [
@@ -126,4 +126,123 @@ const branch = (name, tip, current) => ({ name, tip, kind: current ? "current" :
   }
 }
 
-console.log("versionMap layout: 5 cases OK");
+// --- 6. Wrapping a straight line: even bands, one row each, every band starting at x 0. -------
+const line = (n) => {
+  const cells = [];
+  const edges = [];
+  for (let c = 1; c <= n; c++) {
+    cells.push({ id: `c${c}`, col: c, lane: 0 });
+    if (c > 1) edges.push({ fromCol: c - 1, toCol: c });
+  }
+  return { cells, edges };
+};
+{
+  const { cells, edges } = line(30);
+  const w = wrapVersionMap(cells, edges, 10);
+  assert.deepEqual(
+    w.bands.map((b) => [b.start, b.end]),
+    [
+      [1, 10],
+      [11, 20],
+      [21, 30],
+    ]
+  );
+  assert.equal(w.rows, 3, "a band with no branches is one row");
+  assert.deepEqual(w.at.get("c11"), { band: 1, x: 0, row: 1 });
+  const flat = wrapVersionMap(cells, edges, 0);
+  assert.equal(flat.bands.length, 1, "0 means don't wrap");
+  assert.deepEqual(flat.at.get("c30"), { band: 0, x: 29, row: 0 });
+}
+
+// --- 7. A cut never lands where a side branch is alive if a trunk-only boundary is in reach. --
+// Branch forks off col 9 and merges back at col 12; the natural cut (after col 10) would sever it.
+{
+  const { cells, edges } = line(24);
+  cells.push({ id: "b10", col: 10, lane: 1 }, { id: "b11", col: 11, lane: 1 });
+  edges.push({ fromCol: 9, toCol: 10 }, { fromCol: 10, toCol: 11 }, { fromCol: 11, toCol: 12 });
+  const w = wrapVersionMap(cells, edges, 10);
+  const first = w.bands[0];
+  assert.ok(first.end < 9 || first.end >= 12, `cut after ${first.end} severs the branch`);
+  const band = w.at.get("b10").band;
+  assert.equal(w.at.get("b11").band, band, "the branch stays in one band");
+  assert.equal(w.at.get("c9").band, band, "with the version it forked from");
+  assert.equal(w.at.get("c12").band, band, "and the version it merged into");
+  assert.equal(w.bands[band].rowCount, 2, "only that band grows a second row");
+}
+
+// --- 9. Side lanes that never meet share one row. --------------------------------------------
+// The screenshot case: a one-version experiment off col 1 and another off col 8, both abandoned.
+// Each used to get its own canvas-wide row, so the second hung two rows down under empty space.
+const fork = (cells, edges, id, col, lane, parentCol) => {
+  cells.push({ id, col, lane });
+  edges.push({ fromCol: parentCol, toCol: col, fromLane: 0, toLane: lane });
+};
+const laned = (n) => {
+  const { cells, edges } = line(n);
+  for (const e of edges) Object.assign(e, { fromLane: 0, toLane: 0 });
+  return { cells, edges };
+};
+{
+  const { cells, edges } = laned(17);
+  fork(cells, edges, "a2", 2, 1, 1);
+  fork(cells, edges, "b9", 9, 2, 8);
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.rows, 2, "trunk plus one shared side row");
+  assert.equal(w.at.get("a2").row, 1);
+  assert.equal(w.at.get("b9").row, 1, "the later experiment reuses the free row");
+}
+
+// --- 10. Lanes alive at the same time still get separate rows. --------------------------------
+{
+  const { cells, edges } = laned(12);
+  fork(cells, edges, "a3", 3, 1, 2);
+  cells.push({ id: "a4", col: 4, lane: 1 }, { id: "a5", col: 5, lane: 1 });
+  edges.push(
+    { fromCol: 3, toCol: 4, fromLane: 1, toLane: 1 },
+    { fromCol: 4, toCol: 5, fromLane: 1, toLane: 1 }
+  );
+  fork(cells, edges, "b5", 5, 2, 4); // forks while lane 1 is still going
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.at.get("a3").row, 1);
+  assert.equal(w.at.get("b5").row, 2, "overlapping lanes don't share");
+}
+
+// --- 11. A merge's column counts as the lane's reach; touching at that column is fine. --------
+// Lane 1 runs cols 3-4 and merges into the trunk at col 5. Lane 2 forking off col 5 may share the
+// row (the merge climbs before col 5, the fork drops after it); lane 3 forking off col 4 may not.
+{
+  const { cells, edges } = laned(12);
+  fork(cells, edges, "a3", 3, 1, 2);
+  cells.push({ id: "a4", col: 4, lane: 1 });
+  edges.push(
+    { fromCol: 3, toCol: 4, fromLane: 1, toLane: 1 },
+    { fromCol: 4, toCol: 5, fromLane: 1, toLane: 0 }
+  );
+  fork(cells, edges, "b6", 6, 2, 5);
+  fork(cells, edges, "c5", 5, 3, 4);
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.at.get("b6").row, 1, "starts where lane 1's merge ends");
+  assert.equal(w.at.get("c5").row, 2, "would sit under lane 1's merge connector");
+}
+
+// --- 12. A branch off a side branch hangs below its parent, even with room above. -------------
+{
+  const { cells, edges } = laned(12);
+  fork(cells, edges, "a3", 3, 1, 2);
+  fork(cells, edges, "s4", 4, 2, 3); // off lane 1's a3, not the trunk
+  edges[edges.length - 1].fromLane = 1;
+  const w = wrapVersionMap(cells, edges, 0);
+  assert.equal(w.at.get("a3").row, 1);
+  assert.equal(w.at.get("s4").row, 2);
+}
+
+// --- 8. Given two equally good cuts, a session break wins. ------------------------------------
+{
+  const { cells, edges } = line(20);
+  const t0 = Date.parse("2026-01-01T09:00:00Z");
+  for (const c of cells) c.time = t0 + c.col * 60_000 + (c.col > 11 ? SESSION_GAP_MS : 0);
+  const w = wrapVersionMap(cells, edges, 10);
+  assert.equal(w.bands[0].end, 11, "the cut lands on the overnight gap, not at exactly 10");
+}
+
+console.log("versionMap layout: 12 cases OK");
