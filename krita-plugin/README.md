@@ -83,12 +83,15 @@ could hold several files. Picking individual layers is only in the desktop app's
 
 **The ⋮ menu** has the rest, in the same three groups as the desktop app's panel menu: "Discard
 checked changes"; "Set aside checked changes…" (with an optional label); then "Bring back latest"
-(showing how many are set aside) and "Bring back…" to pick one from a list. Setting work aside parks
+(showing how many are set aside) and "Bring back…" to pick one from a list, which names the branch a
+set-aside came from when it isn't the one you're on (bringing it back applies it to the current
+branch). Set aside saves the painting first, like Commit, so it also takes unsaved strokes. Bring back
+doesn't: with unsaved work open it asks you to save first. Setting work aside parks
 it to the side of history and puts the painting back to your last version, so nothing is lost. It's
 also the quickest way past a branch switch that's blocked by unsaved work: the docker offers "Set
 aside & switch" when that happens. If the painting changed while work was set aside, bringing it back
-merges the set-aside layers in on top instead of overwriting anything (see
-[`docs/stashes.md`](../docs/stashes.md)).
+merges the set-aside layers in on top instead of overwriting anything, and the status line says so
+(see [`docs/stashes.md`](../docs/stashes.md)).
 
 **Discard is the one that bites.** It reverts the painting to its last committed version, so
 everything since, including work the docker saved for you, is gone, and it won't be in the reopened
@@ -174,7 +177,9 @@ the plugin folder.
   folder prefix, because a neighboring painting has a different history entirely.
 - **Memory to disk** (`_save_tracked`): the tracked `.kra`, when Krita reports it modified, is saved
   on focus entering the docker (`QApplication.focusChanged`, not an event filter, because focus lands
-  on child widgets and `FocusIn` never reaches the dock), on refresh, and before a commit. Only `.kra`,
+  on child widgets and `FocusIn` never reaches the dock), on refresh, and before a commit or a set aside.
+  Those last two can't rely on the focus hook: the ⋮ button takes no focus, so a set aside picked
+  straight from the canvas used to hit `_rebuild_docs`' unsaved-work refusal. Only `.kra`,
   because saving a `.png` can raise an export dialog and hang the UI thread. Commit must call
   `refresh()` between the save and `_selected_paths()`, or it would skip the work it just wrote, and
   `busy` is set during the save because `doc.save()` spins the event loop, which would let the poll
@@ -188,6 +193,10 @@ the plugin folder.
   calls, and if the switch fails after the set-aside reverted the file, skipping the reopen would
   let the next Ctrl+S write the set-aside work back over it. `test_kvc_client.py` pins this against
   stub Qt modules.
+- **The status line holds a message** (`_notify`, `_show_error`) for `NOTICE_MS` (6 s) before the
+  poll's "✓ Saved" / "● Unsaved changes" (`_show_state`) may replace it. The poll writes that line
+  every 1.5 s, and the actions call `refresh()` right after reporting, so without the hold every
+  result, including the bring-back conflict and the save-first refusal, disappeared at once.
 - The tick state lives in `VcDocker.checked`, not in the list widget, because the poll rebuilds the
   list and would wipe a tick mid-edit; the rebuild is skipped when the list of paths hasn't changed.
 - The author name is a plugin-local Krita setting (Krita has no login shared with the desktop app). It

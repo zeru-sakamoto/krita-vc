@@ -11,6 +11,7 @@ an open document).
 import functools
 import json
 import os
+import time
 import traceback
 
 from krita import DockWidget, Krita
@@ -47,15 +48,26 @@ PAGE_NO_BINARY = 0
 PAGE_EMPTY = 1
 PAGE_MAIN = 2
 
+# How long a message (an error, "Brought back ✓") holds the status line before the poll may put
+# "✓ Saved" back. Without a hold the next tick — or the refresh() an action runs right after
+# reporting — overwrote it before it could be read.
+NOTICE_MS = 6000
 
-def _stash_title(stash):
+
+def _stash_title(stash, current_branch=None):
     """One-line name for a set-aside, for the picker. Mirrors the desktop's stashTitle/
-    stashSummary (src/components/vcs/StashDialogs.tsx): the label, else the files it holds."""
+    stashSummary (src/components/vcs/StashDialogs.tsx): the label, else the files it holds.
+    Names the branch it came from when that isn't the one it would land on — bringing it back
+    applies it to the current branch, which is easy to miss otherwise."""
     files = [os.path.basename(c.get("path", "?")) for c in (stash.get("changes") or [])]
     name = (stash.get("label") or "").strip()
     if not name:
         name = ", ".join(files[:2]) + (f" +{len(files) - 2}" if len(files) > 2 else "")
-    return f"{name or 'Empty'} — {len(files)} {'file' if len(files) == 1 else 'files'}"
+    title = f"{name or 'Empty'} — {len(files)} {'file' if len(files) == 1 else 'files'}"
+    origin = stash.get("branch")
+    if origin and current_branch and origin != current_branch:
+        title += f" (from “{origin}”)"
+    return title
 
 
 def guard(method):
@@ -108,6 +120,8 @@ class VcDocker(DockWidget):
         self.checked = set()
         self._shown_paths = None
         self.stash_count = 0
+        self.current_branch = None
+        self._notice_until = 0.0
 
         self.stack = QStackedWidget()
         self.setWidget(self.stack)
@@ -332,7 +346,17 @@ class VcDocker(DockWidget):
         """
 
     def _show_error(self, message):
-        self.status_label.setText(f"⚠ {message}")
+        self._notify(f"⚠ {message}")
+
+    def _notify(self, text):
+        """Show a message that the poll won't overwrite for NOTICE_MS."""
+        self.status_label.setText(text)
+        self._notice_until = time.monotonic() + NOTICE_MS / 1000
+
+    def _show_state(self, text):
+        """The poll's "✓ Saved" / "● Unsaved changes", unless a message is still being held."""
+        if time.monotonic() >= self._notice_until:
+            self.status_label.setText(text)
 
     def _show_empty(self, message):
         self.tracked_doc = None
@@ -377,7 +401,10 @@ class VcDocker(DockWidget):
                 f"Save “{os.path.basename(doc_path)}” as .kra to version it."
             )
 
+        previous = self.tracked_doc
         self.tracked_doc = kvc.find_doc(doc_path)
+        if self.tracked_doc != previous:
+            self._notice_until = 0.0  # a message about another document doesn't carry over
         if not self.tracked_doc:
             return self._show_empty(
                 "This artwork isn't version-controlled.\n"
@@ -397,12 +424,9 @@ class VcDocker(DockWidget):
         if self.visibleRegion().isEmpty():
             return
 
-        if dirty:
-            # Mostly seen while painting — focusing this panel saves. It means the canvas is
-            # ahead of the changelist below.
-            self.status_label.setText("● Unsaved changes")
-        else:
-            self.status_label.setText("✓ Saved")
+        # "Unsaved" is mostly seen while painting — focusing this panel saves. It means the
+        # canvas is ahead of the changelist below.
+        self._show_state("● Unsaved changes" if dirty else "✓ Saved")
 
         try:
             # At most one spawn per tick, not two: `status` carries the branch list as well, and
@@ -418,9 +442,10 @@ class VcDocker(DockWidget):
         # in a Qt slot.
         changes = result.get("changes") or []
         self.stash_count = result.get("stashes") or 0
+        self.current_branch = result.get("branch")
         self._populate_changes(changes)
         self._populate_branch_menu(result)
-        self._populate_options_menu(len(changes))
+        self._populate_options_menu(len(changes), dirty)
 
         # Not gated on `dirty`: committing saves first. Nothing ticked commits nothing though,
         # so don't offer it — the desktop's "commit everything anyway?" confirm has no
@@ -494,9 +519,11 @@ class VcDocker(DockWidget):
         if old_menu is not None:
             old_menu.deleteLater()
 
-    def _populate_options_menu(self, n_changes):
+    def _populate_options_menu(self, n_changes, dirty=False):
         """Three groups, mirroring the desktop's panel-options menu: discard, set aside,
-        bring back. Same don't-rebuild-a-visible-popup rule as the branch menu."""
+        bring back. Same don't-rebuild-a-visible-popup rule as the branch menu.
+
+        Set aside is offered for unsaved canvas work too, since it saves first (as commit does)."""
         old_menu = self.options_button.menu()
         if old_menu is not None and old_menu.isVisible():
             return
@@ -508,7 +535,7 @@ class VcDocker(DockWidget):
         menu.addSeparator()
         aside = menu.addAction("Set aside checked changes…")
         aside.triggered.connect(self._on_set_aside)
-        aside.setEnabled(n_changes > 0)
+        aside.setEnabled(n_changes > 0 or dirty)
         menu.addSeparator()
         latest = menu.addAction(
             "Bring back latest" + (f"  ({self.stash_count} set aside)" if self.stash_count else "")
@@ -542,7 +569,7 @@ class VcDocker(DockWidget):
         if failed:
             self._show_error(f"Couldn't save {', '.join(failed)}.")
         elif saved:
-            self.status_label.setText(f"Saved {', '.join(saved)} ✓")
+            self._notify(f"Saved {', '.join(saved)} ✓")
 
     # --- keeping disk and canvas in step ---------------------------------------------
 
@@ -795,7 +822,7 @@ class VcDocker(DockWidget):
             return
         self.message_box.setPlainText("")
         self.refresh()
-        self.status_label.setText("Saved version ✓")
+        self._notify("Saved version ✓")
 
     @guard
     def _on_discard(self):
@@ -816,12 +843,27 @@ class VcDocker(DockWidget):
         ):
             return
         if self._rebuild_docs(lambda: kvc.discard(self.tracked_doc, paths)):
-            self.status_label.setText("Discarded ✓")
+            self._notify("Discarded ✓")
         self.refresh()
 
     @guard
     def _on_set_aside(self):
         if not self._require_repo():
+            return
+        # Save first, as committing does: set aside what's on the canvas, not the last Ctrl+S.
+        # Without it any unsaved stroke made _rebuild_docs refuse — and the ⋮ button takes no
+        # focus, so the save-on-focus hook never ran first to prevent that.
+        saved, failed = self._save_tracked()
+        if failed:
+            self._show_error(f"Couldn't save {', '.join(failed)} — nothing set aside.")
+            return
+        if saved:
+            # Same reason as in _commit_with_message: the changelist predates the save.
+            self.refresh()
+            if not self._require_repo():
+                return
+        if not self._shown_paths:
+            self._show_error("Nothing to set aside — the artwork matches its latest version.")
             return
         paths = self._selected_paths()
         if paths is not None and not paths:
@@ -836,7 +878,7 @@ class VcDocker(DockWidget):
         if self._rebuild_docs(
             lambda: kvc.stash(self.tracked_doc, author, label.strip(), paths)
         ):
-            self.status_label.setText("Set aside ✓")
+            self._notify("Set aside ✓")
         self.refresh()
 
     @guard
@@ -859,7 +901,9 @@ class VcDocker(DockWidget):
             return
         # Numbered because getItem hands back the chosen *text*, not its row: two unlabelled
         # set-asides of the same file would render identically and index() would pop the wrong one.
-        labels = [f"{i + 1}. {_stash_title(s)}" for i, s in enumerate(stashes)]
+        labels = [
+            f"{i + 1}. {_stash_title(s, self.current_branch)}" for i, s in enumerate(stashes)
+        ]
         choice, ok = QInputDialog.getItem(
             self.stack, "Bring back", "Set aside:", labels, 0, False
         )
@@ -868,9 +912,18 @@ class VcDocker(DockWidget):
 
     def _pop(self, stash):
         stash_id = stash.get("id") or ""
+        # Changes on disk mean the engine folds the set-aside layers into the newer work rather
+        # than replacing it (stash::pop). The CLI's answer doesn't say which happened, so read it
+        # off the status beforehand — free while nothing has changed since the last poll.
+        merging = bool(kvc.status_cached(self.tracked_doc).get("changes"))
         try:
             if self._rebuild_docs(lambda: kvc.stash_pop(self.tracked_doc, stash_id)):
-                self.status_label.setText("Brought back ✓")
+                self._notify(
+                    "Brought back ✓ — added to your newer work as extra layers "
+                    "(clashing names end in “[2]”)."
+                    if merging
+                    else "Brought back ✓"
+                )
         except kvc.KvcError as e:
             # Its own prefix, deliberately distinct from the dirty-tree one — the stash is
             # left intact, so the way out is to deal with the working file first.

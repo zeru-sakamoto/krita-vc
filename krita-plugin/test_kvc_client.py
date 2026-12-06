@@ -257,6 +257,31 @@ def test_rebuild_docs_reopens_when_a_later_step_fails():
     assert reopened == ["art.kra"], reopened
 
 
+def test_poll_does_not_overwrite_a_fresh_message():
+    # Set-aside / bring-back report in the status line, then refresh() — which writes "✓ Saved"
+    # there on every tick. Without the hold their message (or refusal) vanished at once.
+    docker = load_docker()
+    shown = []
+    fake = types.SimpleNamespace(
+        status_label=types.SimpleNamespace(setText=shown.append), _notice_until=0.0
+    )
+    fake._notify = lambda text: docker.VcDocker._notify(fake, text)
+    docker.VcDocker._show_error(fake, "Save (Ctrl+S) first.")
+    docker.VcDocker._show_state(fake, "✓ Saved")
+    assert shown == ["⚠ Save (Ctrl+S) first."], shown
+    fake._notice_until = 0.0  # the hold ran out
+    docker.VcDocker._show_state(fake, "✓ Saved")
+    assert shown[-1] == "✓ Saved", shown
+
+
+def test_stash_title_names_another_branch():
+    docker = load_docker()
+    stash = {"label": "sky", "branch": "idea", "changes": [{"path": "a.kra"}]}
+    assert docker._stash_title(stash, "idea") == "sky — 1 file"
+    assert docker._stash_title(stash, "main") == "sky — 1 file (from “idea”)"
+    assert docker._stash_title({"changes": [{"path": "x/a.kra"}]}) == "a.kra — 1 file"
+
+
 def test_status_poll_skips_the_spawn_while_nothing_changed():
     # The docker polls every 1.5 s on Krita's UI thread. While the document and the store's
     # state files are as they were at the last answer, that answer stands — no process.
