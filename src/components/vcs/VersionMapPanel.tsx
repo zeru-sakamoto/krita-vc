@@ -336,7 +336,7 @@ function VersionMap({
   onShowChanges,
 }: VersionMapPanelProps) {
   const { artistMode } = useArtistMode();
-  const { refresh, scanning } = useRepository();
+  const { refresh, scanning, versionSavedNonce } = useRepository();
   const [openId, setOpenId] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(() => localStorage.getItem(SHOW_ALL_KEY) === "1");
   // Pick-a-version mode: the action bar asked for a starting point, so the next node click
@@ -704,6 +704,24 @@ function VersionMap({
     const t = setTimeout(jumpToLatest, 0); // after React Flow has measured the nodes
     return () => clearTimeout(t);
   }, [latestX, latestY, jumpToLatest]);
+
+  // A commit or restore just made a new version (the shell has switched to this view): close any
+  // open version, e.g. the one Restore was pressed on, and centre on the tip. The jump above
+  // only fires when the tip *moves*, and the history refetch can land while the canvas is still
+  // unmounted behind a drilldown, so this asks once more as soon as the canvas is back. Once the
+  // refetch lands, that effect follows the new tip as usual.
+  const pendingJump = useRef(false);
+  useEffect(() => {
+    if (versionSavedNonce === 0) return;
+    pendingJump.current = true;
+    setOpenId(null);
+  }, [versionSavedNonce]);
+  useEffect(() => {
+    if (!pendingJump.current || openId != null || latestX == null) return;
+    pendingJump.current = false;
+    const t = setTimeout(jumpToLatest, 0);
+    return () => clearTimeout(t);
+  }, [versionSavedNonce, openId, latestX, jumpToLatest]);
 
   const openCommit = openId ? (drawn.find((c) => c.id === openId) ?? null) : null;
 

@@ -101,7 +101,7 @@ function RepoShell({ repo }: { repo: Repository }) {
   const { active: touring, beginIfFirstTime, setConditions } = useTour();
   const { active: onboarding } = useOnboarding();
   const { legacy } = useLegacyHistory();
-  const { refreshNonce, refresh, scanning, setScanning } = useRepository();
+  const { refreshNonce, refresh, scanning, setScanning, versionSavedNonce } = useRepository();
   const commits = useCommits(repo.path, refreshNonce);
   const branches = useBranches(repo.path, refreshNonce);
   // One scan of the tracked artwork for the whole shell. Lifted out of `Sidebar` because the
@@ -186,6 +186,12 @@ function RepoShell({ repo }: { repo: Repository }) {
   useEffect(() => {
     if (!legacy && (activeView === "history" || activeView === "branches")) setActiveView("map");
   }, [legacy, activeView]);
+
+  // A commit or restore just made a new version: show it on the Version Map (which closes any
+  // open version and centres on the new tip itself). 0 is the initial value, not an event.
+  useEffect(() => {
+    if (versionSavedNonce > 0) setActiveView("map");
+  }, [versionSavedNonce]);
 
   // Keep a valid selection as history loads/changes (default to the newest commit).
   useEffect(() => {

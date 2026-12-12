@@ -118,6 +118,12 @@ interface RepositoryValue {
   /** Bumped to make data hooks (scan/history) refetch — e.g. after a commit. */
   refreshNonce: number;
   refresh: () => void;
+  /**
+   * Bumped each time a new version lands from a commit or a restore — the shell answers by
+   * showing the Version Map, centred on it. 0 until the first one.
+   */
+  versionSavedNonce: number;
+  notifyVersionSaved: () => void;
   /** True while a commit is being written — locks staging, drives the StatusBar progress bar. */
   saving: boolean;
   setSaving: (v: boolean) => void;
@@ -265,6 +271,8 @@ export function RepositoryProvider({ children }: { children: React.ReactNode }) 
 
   const [refreshNonce, setRefreshNonce] = useState(0);
   const refresh = useCallback(() => setRefreshNonce((n) => n + 1), []);
+  const [versionSavedNonce, setVersionSavedNonce] = useState(0);
+  const notifyVersionSaved = useCallback(() => setVersionSavedNonce((n) => n + 1), []);
   const [saving, setSaving] = useState(false);
   const [busyMessage, setBusyMessage] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -406,12 +414,13 @@ export function RepositoryProvider({ children }: { children: React.ReactNode }) 
           (c) => ({ commitId: c.id })
         );
         refresh();
+        notifyVersionSaved();
       } finally {
         setSaving(false);
         setBusyMessage(null);
       }
     },
-    [current, refresh]
+    [current, refresh, notifyVersionSaved]
   );
 
   const undoLastCommit = useCallback(async () => {
@@ -641,6 +650,8 @@ export function RepositoryProvider({ children }: { children: React.ReactNode }) 
       checkRepository,
       refreshNonce,
       refresh,
+      versionSavedNonce,
+      notifyVersionSaved,
       saving,
       setSaving,
       busyMessage,
@@ -674,6 +685,8 @@ export function RepositoryProvider({ children }: { children: React.ReactNode }) 
       checkRepository,
       refreshNonce,
       refresh,
+      versionSavedNonce,
+      notifyVersionSaved,
       saving,
       busyMessage,
       scanning,

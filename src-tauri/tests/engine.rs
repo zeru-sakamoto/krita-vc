@@ -2158,7 +2158,7 @@ fn merge_fast_forward() {
 }
 
 #[test]
-fn merge_three_way_conflict_takes_source_and_flags() {
+fn merge_three_way_same_layer_conflict_keeps_both_and_flags() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut r = seeded_repo(&dir);
@@ -2174,8 +2174,50 @@ fn merge_three_way_conflict_takes_source_and_flags() {
     let m = branch::merge_branch(&mut r, "feat", "t").unwrap();
     let entry = m.files.iter().find(|f| f.path == "art.kra").unwrap();
     assert_eq!(entry.status, "C");
-    // Source wins on disk.
-    assert_eq!(doc_content(&tracked_doc(root)), maindoc(5));
+    // Both branches changed "Lines": the merge keeps each version, the incoming one renamed.
+    let md = String::from_utf8(doc_content(&tracked_doc(root))).unwrap();
+    assert!(md.contains(r#"name="Lines (feat)""#), "{md}");
+    assert!(
+        md.contains(r#"opacity="5""#) && md.contains(r#"opacity="2""#),
+        "{md}"
+    );
+    assert!(scan::scan(&r).unwrap().is_empty());
+}
+
+/// When the two versions can't be merged layer by layer (here: different color spaces), the
+/// whole-file rule applies — the source version wins, flagged.
+#[test]
+fn merge_three_way_unmergeable_kra_takes_source_and_flags() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut r = seeded_repo(&dir);
+    let with_cs = |n: i64, cs: &str| {
+        let md = String::from_utf8(maindoc(n)).unwrap().replace(
+            r#"<IMAGE name="img">"#,
+            &format!(r#"<IMAGE name="img" colorspacename="{cs}">"#),
+        );
+        pack_kra(&[
+            ("mimetype", b"application/x-krita".to_vec()),
+            ("maindoc.xml", md.into_bytes()),
+        ])
+    };
+
+    branch::create_branch(&mut r, "feat", None).unwrap();
+    std::fs::write(tracked_doc(root), with_cs(5, "GRAYA")).unwrap();
+    commit::commit_snapshot(&mut r, "feat edits a", "t").unwrap();
+
+    branch::switch_branch(&mut r, "main").unwrap();
+    std::fs::write(tracked_doc(root), with_cs(2, "RGBA")).unwrap();
+    commit::commit_snapshot(&mut r, "main edits a", "t").unwrap();
+
+    let m = branch::merge_branch(&mut r, "feat", "t").unwrap();
+    let entry = m.files.iter().find(|f| f.path == "art.kra").unwrap();
+    assert_eq!(entry.status, "C");
+    let md = String::from_utf8(doc_content(&tracked_doc(root))).unwrap();
+    assert!(
+        md.contains("GRAYA") && md.contains(r#"opacity="5""#),
+        "{md}"
+    );
     assert!(scan::scan(&r).unwrap().is_empty());
 }
 

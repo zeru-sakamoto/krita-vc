@@ -192,6 +192,7 @@ export function ChangesPanel({
     setSaving,
     setBusyMessage,
     refresh,
+    notifyVersionSaved,
     discardChanges,
     refreshNonce,
   } = useRepository();
@@ -271,6 +272,7 @@ export function ChangesPanel({
       );
       setMessage("");
       refresh(); // refetch changes (now clean) + history
+      notifyVersionSaved(); // the shell jumps to the Version Map to show the new version
     } catch (e) {
       setCommitError(String(e));
     } finally {

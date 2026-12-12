@@ -1,0 +1,197 @@
+name: Update latest release
+
+# Manual only: run from the Actions tab (or `gh workflow run update-latest-release.yml`) to ship
+# a fix *into* the release GitHub marks as Latest, instead of cutting a new version. Rebuilds the
+# installers from `main`, replaces the ones on that release (same file names, so each is swapped
+# in place) and re-attaches a fresh kritavc-plugin.zip. The release's title and notes are left
+# alone; `note` optionally appends a dated line to them so people can see it changed.
+#
+# Refuses unless the app version on `main` matches the Latest release's tag (app-vX.Y.Z): the
+# installer file names carry the version, so a mismatch would pile new installers beside the old
+# ones rather than replace them. Bump the version and use release.yml for a new version instead.
+#
+# The test and build steps mirror release.yml; keep the two in step.
+
+on:
+  workflow_dispatch:
+    inputs:
+      move_tag:
+        description: "Move the release's tag to this commit, so its source download matches the new installers"
+        type: boolean
+        default: true
+      notify_site:
+        description: "Tell kvc-site to re-sync the installers"
+        type: boolean
+        default: true
+      note:
+        description: "Optional line appended to the release notes, e.g. 'Fixes layers lost when merging branches'"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+# Two runs at once would race to delete and re-upload the same assets.
+concurrency:
+  group: update-latest-release
+  cancel-in-progress: false
+
+jobs:
+  # Find the Latest release and check this commit can replace its installers.
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.latest.outputs.tag }}
+      id: ${{ steps.latest.outputs.id }}
+    steps:
+      - name: Only from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Run this from main (it was started on ${GITHUB_REF})."
+          exit 1
+
+      - uses: actions/checkout@v5
+
+      - name: Find the Latest release
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # /releases/latest is the release marked Latest: published, not a draft or prerelease.
+          json=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest")
+          tag=$(jq -r .tag_name <<<"$json")
+          id=$(jq -r .id <<<"$json")
+          version=$(jq -r .version src-tauri/tauri.conf.json)
+          echo "Latest release: $tag (id $id); version on main: $version"
+          if [ "$tag" != "app-v${version}" ]; then
+            echo "::error::The Latest release is $tag but main is version $version. Installer names carry the version, so they wouldn't replace the old ones. Bump to match, or use the Release build workflow for a new version."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+  # Nothing is replaced unless the suites pass (same as release.yml).
+  test:
+    needs: resolve
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: node scripts/checkVersionMap.mjs
+      # The app binary embeds dist/ at compile time, and cargo test builds it.
+      - run: npx vite build
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+      - run: python krita-plugin/test_kvc_client.py
+
+  build:
+    needs: [resolve, test]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+          - platform: macos-latest
+            args: --target universal-apple-darwin
+          - platform: ubuntu-22.04
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+
+      - run: npm ci
+
+      - name: Build universal kvc CLI sidecar
+        if: matrix.platform == 'macos-latest'
+        run: |
+          cargo build --manifest-path src-tauri/Cargo.toml --release --bin kvc --target aarch64-apple-darwin
+          cargo build --manifest-path src-tauri/Cargo.toml --release --bin kvc --target x86_64-apple-darwin
+          mkdir -p src-tauri/target/universal-apple-darwin/release
+          lipo -create \
+            src-tauri/target/aarch64-apple-darwin/release/kvc \
+            src-tauri/target/x86_64-apple-darwin/release/kvc \
+            -output src-tauri/target/universal-apple-darwin/release/kvc
+
+      # releaseId mode: upload into the existing release, replacing assets with the same name.
+      # Unlike tagName mode it doesn't touch the release's title or notes.
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          releaseId: ${{ needs.resolve.outputs.id }}
+          args: ${{ matrix.args }}
+
+      - name: Replace plugin zip
+        if: matrix.platform == 'ubuntu-22.04'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          cd krita-plugin
+          zip -r kritavc-plugin.zip kritavc.desktop kritavc
+          gh release upload "$TAG" kritavc-plugin.zip --repo "$GITHUB_REPOSITORY" --clobber
+
+  # Only once every installer is in place.
+  finalize:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Move the tag to this commit
+        if: inputs.move_tag
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+
+      - name: Append a note to the release
+        if: inputs.note != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          NOTE: ${{ inputs.note }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q .body > notes.md
+          printf '\n\n**Updated %s:** %s\n' "$(date -u +%Y-%m-%d)" "$NOTE" >> notes.md
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+
+      # Same dispatch notify-site.yml sends on publish; that one doesn't fire here, since the
+      # release was published long ago.
+      - name: Notify kvc-site
+        if: inputs.notify_site
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+        run: |
+          gh api "repos/zeru-sakamoto/kvc-site/dispatches" \
+            -f event_type=krita-vc-release \
+            -F "client_payload[tag]=$TAG"
