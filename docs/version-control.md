@@ -409,8 +409,16 @@ across branches for free.
   of the source tip (the tip moves, with no new commit). Otherwise it does a per-file three-way merge
   against the merge base (the first common ancestor). A file changed only in the source is taken; a
   file changed only in the current branch is kept (no entry, since the first parent already has it);
-  a file changed in both takes the source version and is flagged `"C"`, because art files can't be
-  merged by content, and the UI shows the flag as "Needs review". When one side deleted a file and the
+  a `.kra` changed in both is merged **layer by layer** (`merge::merge_three_way`). Top-level layers
+  are matched by uuid and compared on content against the merge base, so a layer one branch added or
+  painted keeps that branch's version, and a layer deleted on one side and untouched on the other is
+  deleted. A layer edited on both sides keeps both copies (the incoming one renamed
+  `"<name> (<branch>)"`, placed just above) and the file is flagged `"C"`, which the UI shows as
+  "Needs review"; so is a layer one side deleted and the other edited, which keeps the edit. Changes
+  outside the layer stack come from the current branch, except canvas size and resolution changed
+  only by the source. The stale `mergedimage.png`/`preview.png` are dropped, as in layer staging.
+  Only when that merge can't be done (different color spaces, an unreadable `maindoc.xml`) does the
+  old whole-file rule apply: the source version wins, flagged `"C"`. When one side deleted a file and the
   other edited it, the edit is kept rather than the deletion winning, so a conflict never destroys
   data, and it's flagged `"C"` either way. The merge commit has `parents: [current_tip, source_tip]`,
   and its `files` is the merged result's diff against the first parent, which keeps the fold

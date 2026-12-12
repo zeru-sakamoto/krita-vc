@@ -597,3 +597,475 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
+
+// --- three-way layer merge (branch merges) ------------------------------------------------
+
+/// Result of [`merge_three_way`]: the merged `.kra` and whether any layer needed a judgement call.
+pub struct ThreeWay {
+    pub bytes: Vec<u8>,
+    /// `true` when both sides changed the same layer (both versions are kept, the incoming one
+    /// renamed), one side deleted a layer the other edited (the edit is kept), or the incoming
+    /// side's changes were outside the layer stack and couldn't be carried over.
+    pub conflicted: bool,
+}
+
+/// One top-level layer of the merged stack: kept from `ours` verbatim, or taken from `theirs`.
+enum Slot {
+    Ours(usize),
+    /// Index into theirs' top-level layers, plus a new name when it's a conflict copy (which
+    /// also forces fresh uuids so it doesn't share an identity with the layer it sits beside).
+    Theirs(usize, Option<String>),
+}
+
+/// Image attributes a branch can legitimately change outside the layer stack (canvas resize,
+/// resolution change), carried over when only the incoming side changed them.
+const IMAGE_ATTRS: &[&str] = &["width", "height", "x-res", "y-res"];
+
+/// Three-way merge of a `.kra` changed on both branches, at **top-level layer** granularity.
+///
+/// `base` is the merge base, `ours` the current branch's version (the document the result is
+/// built from — everything outside the layer stack comes from it), `theirs` the branch being
+/// merged in. Layers are matched by uuid and compared on content + meaningful metadata, the same
+/// test [`merge_layers`] uses:
+///
+/// - changed only on one side → that side's version;
+/// - added on either side → kept, placed below its upper neighbour from that side's stack;
+/// - deleted on one side and untouched on the other → deleted;
+/// - deleted on one side, edited on the other → the edit is kept (conflict);
+/// - edited differently on both sides → both kept, the incoming copy directly above ours and
+///   renamed `"<name> (<theirs_label>)"` (conflict) so the artist picks by hand.
+///
+/// No layer is ever lost. The composite and thumbnail are dropped, as in [`crate::stage`]: they'd
+/// show `ours`, and both are regenerable.
+pub fn merge_three_way(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    theirs_label: &str,
+) -> Result<ThreeWay> {
+    let docs = [
+        read_entry(base, "maindoc.xml")?,
+        read_entry(ours, "maindoc.xml")?,
+        read_entry(theirs, "maindoc.xml")?,
+    ];
+    let xmls: Vec<&str> = docs
+        .iter()
+        .map(|d| std::str::from_utf8(d).map_err(|_| fail("maindoc.xml is not UTF-8")))
+        .collect::<Result<_>>()?;
+    let opts = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let trees: Vec<roxmltree::Document> = xmls
+        .iter()
+        .map(|x| {
+            roxmltree::Document::parse_with_options(x, opts)
+                .map_err(|e| fail(&format!("maindoc: {e}")))
+        })
+        .collect::<Result<_>>()?;
+    let (ours_xml, theirs_xml) = (xmls[1], xmls[2]);
+    let images: Vec<roxmltree::Node> = trees.iter().map(image_node).collect::<Result<_>>()?;
+    let (base_img, ours_img, theirs_img) = (images[0], images[1], images[2]);
+
+    if ours_img.attribute("colorspacename") != theirs_img.attribute("colorspacename") {
+        return Err(fail("the two branches use different color spaces"));
+    }
+    let names: Vec<&str> = images
+        .iter()
+        .map(|i| i.attribute("name").unwrap_or(""))
+        .collect();
+    let (ours_name, theirs_name) = (names[1], names[2]);
+
+    fn top<'a>(img: roxmltree::Node<'a, 'a>) -> Result<Vec<roxmltree::Node<'a, 'a>>> {
+        Ok(layers_node_with(img, fail)?
+            .children()
+            .filter(|n| n.is_element() && n.has_tag_name("layer"))
+            .collect())
+    }
+    let base_top = top(base_img)?;
+    let ours_top = top(ours_img)?;
+    let theirs_top = top(theirs_img)?;
+
+    // (signature, canonical content) of a layer — what "changed" is measured on.
+    type Fp = (String, Vec<Vec<u8>>);
+    let fp = |kra: &[u8], image: &str, layer: roxmltree::Node| -> Result<Fp> {
+        let files: HashSet<String> = subtree_attr(layer, "filename").into_iter().collect();
+        Ok((layer_sig(layer), layer_content(kra, image, &files)?))
+    };
+    let index =
+        |kra: &[u8], image: &str, layers: &[roxmltree::Node]| -> Result<HashMap<String, Fp>> {
+            let mut out = HashMap::new();
+            for l in layers {
+                if let Some(u) = l.attribute("uuid") {
+                    out.insert(u.to_string(), fp(kra, image, *l)?);
+                }
+            }
+            Ok(out)
+        };
+    let base_fp = index(base, names[0], &base_top)?;
+    let ours_fp = index(ours, ours_name, &ours_top)?;
+    let theirs_fp = index(theirs, theirs_name, &theirs_top)?;
+    let ours_pos = |u: &str| ours_top.iter().position(|l| l.attribute("uuid") == Some(u));
+
+    let mut conflicted = false;
+    // Whether their side changed anything this merge can see (layers or canvas), whether or not
+    // ours already has the same change. Only "changed nothing visible here" is suspicious.
+    let mut they_changed = false;
+    let mut slots: Vec<Slot> = (0..ours_top.len()).map(Slot::Ours).collect();
+    let find_ours = |slots: &[Slot], i: usize| {
+        slots
+            .iter()
+            .position(|s| matches!(s, Slot::Ours(j) if *j == i))
+    };
+
+    // Deleted on their side: drop it from ours too, unless ours edited it since the base.
+    for (u, b) in &base_fp {
+        if theirs_fp.contains_key(u) {
+            continue;
+        }
+        they_changed = true;
+        if let (Some(i), Some(o)) = (ours_pos(u), ours_fp.get(u)) {
+            if o == b {
+                if let Some(at) = find_ours(&slots, i) {
+                    slots.remove(at);
+                }
+            } else {
+                conflicted = true;
+            }
+        }
+    }
+
+    // Walk their stack top-first; `last` is the slot of the previous (upper) layer, so a layer
+    // only they have lands right below its upper neighbour.
+    let mut last: Option<usize> = None;
+    for (ti, t) in theirs_top.iter().enumerate() {
+        let u = t.attribute("uuid").unwrap_or("");
+        let (b, o, th) = (base_fp.get(u), ours_fp.get(u), theirs_fp.get(u));
+        let oi = ours_pos(u).filter(|_| !u.is_empty());
+        let at_ours = oi.and_then(|i| find_ours(&slots, i));
+
+        let unchanged_by_them = b.is_some() && b == th;
+        if !unchanged_by_them {
+            they_changed = true;
+        }
+        if unchanged_by_them || (o.is_some() && o == th) {
+            // Nothing new from them (or both made the identical change): ours stands.
+            if at_ours.is_some() {
+                last = at_ours;
+            }
+            continue;
+        }
+        match at_ours {
+            Some(at) if b.is_some() && b == o => {
+                // Only they changed it: take theirs in place.
+                slots[at] = Slot::Theirs(ti, None);
+                last = Some(at);
+            }
+            Some(at) => {
+                // Both changed it (or both added the same uuid differently): keep both.
+                conflicted = true;
+                let name = t.attribute("name").unwrap_or("Layer");
+                slots.insert(
+                    at,
+                    Slot::Theirs(ti, Some(format!("{name} ({theirs_label})"))),
+                );
+                last = Some(at + 1);
+            }
+            None => {
+                // Added by them, or deleted by us but edited by them (keep the edit).
+                if b.is_some() {
+                    conflicted = true;
+                }
+                let at = last.map_or(0, |l| l + 1);
+                slots.insert(at, Slot::Theirs(ti, None));
+                last = Some(at);
+            }
+        }
+    }
+
+    // Canvas-level attributes only they changed.
+    let mut image_sets: Vec<(&str, &str)> = Vec::new();
+    for k in IMAGE_ATTRS {
+        let (b, o, t) = (
+            base_img.attribute(*k),
+            ours_img.attribute(*k),
+            theirs_img.attribute(*k),
+        );
+        if t != b {
+            they_changed = true;
+        }
+        if t != b && t != o {
+            if o == b {
+                if let Some(t) = t {
+                    image_sets.push((k, t));
+                }
+            } else {
+                conflicted = true;
+            }
+        }
+    }
+    if !they_changed {
+        // Their copy of the file differs from the base, but nothing in the layer stack or canvas
+        // does: the difference is somewhere this merge can't carry. Keep ours, and say so.
+        // (A change ours already made identically is *not* this case: there's nothing to carry.)
+        conflicted = true;
+    }
+
+    // --- ids: what the surviving ours layers hold, so incoming layers never collide --------
+    let kept_ours: Vec<usize> = slots
+        .iter()
+        .filter_map(|s| match s {
+            Slot::Ours(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    let mut taken_uuids: HashSet<String> = HashSet::new();
+    let mut kept_files: HashSet<String> = HashSet::new();
+    for i in &kept_ours {
+        taken_uuids.extend(descendant_attr(ours_top[*i], "uuid"));
+        kept_files.extend(descendant_attr(ours_top[*i], "filename"));
+    }
+    // Data files of ours layers that left the stack: dropped from the archive, and free to reuse.
+    let mut dropped_files: HashSet<String> = HashSet::new();
+    for (i, l) in ours_top.iter().enumerate() {
+        if !kept_ours.contains(&i) {
+            dropped_files.extend(
+                descendant_attr(*l, "filename")
+                    .into_iter()
+                    .filter(|f| !kept_files.contains(f)),
+            );
+        }
+    }
+    let mut taken_files: HashSet<String> = kept_files.clone();
+    taken_files.extend(
+        archive_layer_files(ours, ours_name)?
+            .into_iter()
+            .filter(|f| !dropped_files.contains(f)),
+    );
+    let mut next_fn = 1 + taken_files
+        .iter()
+        .chain(dropped_files.iter())
+        .filter_map(|f| f.strip_prefix("layer").and_then(|n| n.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(0);
+    let mut uid_ctr: u64 = 0;
+    let mut file_renames: Vec<(String, String)> = Vec::new();
+
+    let mut frags: Vec<String> = Vec::with_capacity(slots.len());
+    for slot in &slots {
+        match slot {
+            Slot::Ours(i) => frags.push(ours_xml[ours_top[*i].range()].to_string()),
+            Slot::Theirs(ti, rename) => {
+                let layer = theirs_top[*ti];
+                let mut frag = theirs_xml[layer.range()].to_string();
+                // Filenames: keep theirs' where free (keeps tile dedup against history).
+                let mut fmap: HashMap<String, String> = HashMap::new();
+                for old in subtree_attr(layer, "filename") {
+                    let new = if taken_files.contains(&old) {
+                        loop {
+                            let cand = format!("layer{next_fn}");
+                            next_fn += 1;
+                            if !taken_files.contains(&cand) {
+                                break cand;
+                            }
+                        }
+                    } else {
+                        old.clone()
+                    };
+                    taken_files.insert(new.clone());
+                    file_renames.push((old.clone(), new.clone()));
+                    fmap.insert(old, new);
+                }
+                // uuids: keep the layer's identity unless it's a conflict copy or collides.
+                let mut umap: HashMap<String, String> = HashMap::new();
+                for old in subtree_attr(layer, "uuid") {
+                    let new = if rename.is_some() || taken_uuids.contains(&old) {
+                        loop {
+                            let cand = fresh_uuid(&old, uid_ctr);
+                            uid_ctr += 1;
+                            if !taken_uuids.contains(&cand) {
+                                break cand;
+                            }
+                        }
+                    } else {
+                        old.clone()
+                    };
+                    taken_uuids.insert(new.clone());
+                    umap.insert(old, new);
+                }
+                frag = remap_attr(&frag, "filename", &fmap);
+                frag = remap_attr(&frag, "uuid", &umap);
+                if let Some(new_name) = rename {
+                    let gt = frag.find('>').unwrap_or(frag.len());
+                    if let Some(open) = set_open_name(&frag[..gt], &xml_escape(new_name)) {
+                        frag = format!("{open}{}", &frag[gt..]);
+                    }
+                }
+                frags.push(frag);
+            }
+        }
+    }
+
+    // --- splice the new stack into ours' maindoc -------------------------------------------
+    let ours_layers = layers_node(ours_img)?;
+    let open_end = layers_insert_at(ours_xml, ours_layers, fail)?;
+    let lr = ours_layers.range();
+    if ours_xml[..lr.end].ends_with("/>") {
+        return Err(fail("<layers> is empty"));
+    }
+    let close_start = lr.start
+        + ours_xml[lr.clone()]
+            .rfind("</")
+            .ok_or_else(|| fail("<layers> tag is malformed"))?;
+
+    let img_start = ours_img.range().start;
+    let img_gt = img_start
+        + ours_xml[img_start..]
+            .find('>')
+            .ok_or_else(|| fail("<IMAGE> tag is malformed"))?;
+    let mut img_open = ours_xml[img_start..img_gt].to_string();
+    for (k, v) in &image_sets {
+        img_open = set_open_attr(&img_open, k, v).unwrap_or(img_open);
+    }
+
+    let mut merged =
+        String::with_capacity(ours_xml.len() + frags.iter().map(String::len).sum::<usize>());
+    merged.push_str(&ours_xml[..img_start]);
+    merged.push_str(&img_open);
+    merged.push_str(&ours_xml[img_gt..open_end]);
+    for f in &frags {
+        merged.push('\n');
+        merged.push_str(f);
+    }
+    merged.push('\n');
+    merged.push_str(&ours_xml[close_start..]);
+
+    let bytes = repackage_three_way(
+        ours,
+        theirs,
+        &merged,
+        ours_name,
+        theirs_name,
+        &file_renames,
+        &dropped_files,
+    )?;
+    Ok(ThreeWay { bytes, conflicted })
+}
+
+/// Like [`repackage`], for [`merge_three_way`]: ours' entries minus the data files of layers that
+/// left the stack and minus the (stale) composite + thumbnail, then theirs' files under their
+/// assigned names.
+fn repackage_three_way(
+    ours: &[u8],
+    theirs: &[u8],
+    merged_maindoc: &str,
+    ours_image: &str,
+    theirs_image: &str,
+    file_renames: &[(String, String)],
+    dropped: &HashSet<String>,
+) -> Result<Vec<u8>> {
+    let mut ours_zip = ZipArchive::new(Cursor::new(ours)).map_err(zip_err)?;
+    let mut theirs_zip = ZipArchive::new(Cursor::new(theirs)).map_err(zip_err)?;
+    let rename: HashMap<&str, &str> = file_renames
+        .iter()
+        .map(|(o, n)| (o.as_str(), n.as_str()))
+        .collect();
+    let ours_prefix = format!("{ours_image}/layers/");
+    let theirs_prefix = format!("{theirs_image}/layers/");
+    let component = |rest: &str| rest[..rest.find(['.', '/']).unwrap_or(rest.len())].to_string();
+
+    let mut zw = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..ours_zip.len() {
+        let f = ours_zip.by_index_raw(i).map_err(zip_err)?;
+        if f.is_dir() {
+            continue;
+        }
+        let name = f.name().to_string();
+        if name == "mergedimage.png" || name == "preview.png" {
+            continue;
+        }
+        if name
+            .strip_prefix(&ours_prefix)
+            .is_some_and(|rest| dropped.contains(&component(rest)))
+        {
+            continue;
+        }
+        if name == "maindoc.xml" {
+            drop(f);
+            zw.start_file("maindoc.xml", opts("maindoc.xml"))
+                .map_err(zip_err)?;
+            zw.write_all(merged_maindoc.as_bytes())?;
+        } else {
+            zw.raw_copy_file(f).map_err(zip_err)?;
+        }
+    }
+    for i in 0..theirs_zip.len() {
+        let Some(new_name) = theirs_zip.name_for_index(i).and_then(|name| {
+            let rest = name.strip_prefix(&theirs_prefix)?;
+            let split = rest.find(['.', '/']).unwrap_or(rest.len());
+            let new_fn = rename.get(&rest[..split])?;
+            Some(format!("{ours_prefix}{new_fn}{}", &rest[split..]))
+        }) else {
+            continue;
+        };
+        let f = theirs_zip.by_index_raw(i).map_err(zip_err)?;
+        if f.is_dir() {
+            continue;
+        }
+        zw.raw_copy_file_rename(f, new_name).map_err(zip_err)?;
+    }
+    Ok(zw.finish().map_err(zip_err)?.into_inner())
+}
+
+/// Rewrite every ` key="old"` attribute in `xml` whose value is in `map`, in a single pass — so a
+/// rename chain (`layer1→layer2`, `layer2→layer3`) can't apply twice. The key must follow
+/// whitespace, so `name` never matches inside `filename`.
+fn remap_attr(xml: &str, key: &str, map: &HashMap<String, String>) -> String {
+    if map.iter().all(|(o, n)| o == n) {
+        return xml.to_string();
+    }
+    let needle = format!("{key}=\"");
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(p) = rest.find(&needle) {
+        let boundary = rest[..p].chars().last().is_some_and(char::is_whitespace);
+        let vstart = p + needle.len();
+        let Some(vlen) = rest[vstart..].find('"') else {
+            break;
+        };
+        out.push_str(&rest[..vstart]);
+        let value = &rest[vstart..vstart + vlen];
+        match map.get(value).filter(|_| boundary) {
+            Some(new) => out.push_str(new),
+            None => out.push_str(value),
+        }
+        rest = &rest[vstart + vlen..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Set (or add) attribute `key` in an opening tag (without its closing `>`).
+fn set_open_attr(open_tag: &str, key: &str, value: &str) -> Option<String> {
+    let needle = format!(" {key}=\"");
+    let escaped = xml_escape(value);
+    match open_tag.find(&needle) {
+        Some(p) => {
+            let vstart = p + needle.len();
+            let vend = vstart + open_tag[vstart..].find('"')?;
+            Some(format!(
+                "{}{}{}",
+                &open_tag[..vstart],
+                escaped,
+                &open_tag[vend..]
+            ))
+        }
+        None => {
+            let trimmed = open_tag.trim_end_matches('/');
+            Some(format!(
+                "{trimmed} {key}=\"{escaped}\"{}",
+                &open_tag[trimmed.len()..]
+            ))
+        }
+    }
+}

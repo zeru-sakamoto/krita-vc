@@ -86,10 +86,12 @@ pub fn switch_branch(repo: &mut Repo, name: &str) -> Result<()> {
 }
 
 /// Merge `source` into the current branch. Fast-forwards when possible; otherwise builds a
-/// two-parent merge commit via a per-file three-way against the merge base. Art files can't
-/// be content-merged, so when both sides edited the same file the **source** version wins;
-/// when one side deleted it and the other edited it, the edit is kept (never destroy data on
-/// a conflict) — either way the entry is flagged `"C"` for the UI to surface.
+/// two-parent merge commit via a per-file three-way against the merge base. A `.kra` edited on
+/// both sides is merged **layer by layer** ([`crate::merge::merge_three_way`]): each branch's
+/// added and edited layers survive, and a layer edited on both keeps both copies (flagged
+/// `"C"`). Only when that can't be done (e.g. different color spaces) does the whole-file rule
+/// apply: the **source** version wins. When one side deleted the file and the other edited it,
+/// the edit is kept (never destroy data on a conflict). Conflicts are flagged `"C"` for the UI.
 ///
 /// The merge commit's `files` records the merged result's diff vs the **first parent**
 /// (the current branch) — the invariant `tree_at_commit` folds by.
@@ -170,6 +172,16 @@ pub fn merge_branch(repo: &mut Repo, source: &str, author: &str) -> Result<Commi
         }
         // From here the source side changed the file vs base.
         let conflicted = cur != base; // ...and so did the current branch: collision
+        if conflicted {
+            // Both sides edited the same `.kra`: merge it layer by layer rather than letting one
+            // side's whole file replace the other's (which silently dropped every layer the
+            // current branch added or painted). Falls back to the whole-file rule below when the
+            // documents can't be merged that way.
+            if let Some(merged) = merge_kra(repo, p, &base_tree, &cur_tree, &src_tree, source) {
+                files.push(merged);
+                continue;
+            }
+        }
         match (&src_tree.get(p.as_str()), &cur_tree.get(p.as_str())) {
             (Some(sf), cur_entry) => files.push(CommittedFile {
                 path: p.clone(),
@@ -262,6 +274,50 @@ pub fn merge_branch(repo: &mut Repo, source: &str, author: &str) -> Result<Commi
     repo.branches.set_tip(&id);
     repo.save()?;
     Ok(commit)
+}
+
+/// Layer-level three-way merge of one `.kra` edited on both branches (see
+/// [`crate::merge::merge_three_way`]), stored and described as the merge commit's entry. `None`
+/// when it doesn't apply (not a `.kra` on all three sides) or can't be done (e.g. different color
+/// spaces) — the caller then falls back to the whole-file rule, which never fails.
+fn merge_kra(
+    repo: &mut Repo,
+    path: &str,
+    base_tree: &BTreeMap<String, CommittedFile>,
+    cur_tree: &BTreeMap<String, CommittedFile>,
+    src_tree: &BTreeMap<String, CommittedFile>,
+    source: &str,
+) -> Option<CommittedFile> {
+    let (bf, cf, sf) = (
+        base_tree.get(path)?,
+        cur_tree.get(path)?,
+        src_tree.get(path)?,
+    );
+    if !(bf.is_kra && cf.is_kra && sf.is_kra) {
+        return None;
+    }
+    let attempt = |repo: &mut Repo| -> Result<CommittedFile> {
+        let base = crate::commit::bytes_of(repo, bf)?;
+        let ours = crate::commit::bytes_of(repo, cf)?;
+        let theirs = crate::commit::bytes_of(repo, sf)?;
+        let merged = crate::merge::merge_three_way(&base, &ours, &theirs, source)?;
+        drop((base, ours, theirs));
+        let prev = cf
+            .content
+            .as_deref()
+            .and_then(|h| crate::kra::load_manifest(repo, path, h).ok());
+        let content = crate::kra::commit_kra(repo, path, &merged.bytes, prev.as_deref())?;
+        Ok(CommittedFile {
+            path: path.to_string(),
+            status: if merged.conflicted { "C" } else { "M" }.into(),
+            content: Some(content),
+            is_kra: true,
+            // Filled in from the index once the merged file is written.
+            file_hash: None,
+            original_size: merged.bytes.len() as u64,
+        })
+    };
+    attempt(repo).ok()
 }
 
 /// Remove the branch label. Its commits stay in history (harmless unreachable data,

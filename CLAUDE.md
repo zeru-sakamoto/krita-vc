@@ -314,8 +314,11 @@ branch's tree first, and `branch::create_branch_at` starts one at an **arbitrary
 "go back to version 5 and try a different direction" — via the same `tree_at_commit` +
 `materialize_tree` path, exposed as `create_branch`'s `commit:` arg, mutually exclusive with
 `base:`; reached from the Version Map's **pick-a-version** mode, and deliberately **not** in the
-`kvc` CLI, since the Krita plugin has no version picker to call it from), switch rewrites only files that differ between branch trees, merge fast-forwards or builds a two-parent merge commit (conflicts take the source
-version, flagged `"C"`). Trees fold along the **first-parent chain** (`tree_at_commit`) — every
+`kvc` CLI, since the Krita plugin has no version picker to call it from), switch rewrites only files that differ between branch trees, merge fast-forwards or builds a two-parent merge commit (a `.kra` edited on both sides is merged
+**per top-level layer** by `merge::merge_three_way`, uuid-matched and content-compared against the
+merge base like `merge_layers`; a layer edited on both keeps both copies and flags `"C"`; only an
+unmergeable pair, e.g. different color spaces, falls back to the source version winning, flagged
+`"C"`. Taking the source's whole file used to drop every layer the current branch had added). Trees fold along the **first-parent chain** (`tree_at_commit`) — every
 commit's `files` is by invariant the diff vs its first parent. `list_commits` is scoped to
 commits reachable from the current branch tip unless its `allBranches` flag is set (default
 false, so every existing caller is unchanged), which unions the reachable set over *every*
